@@ -21,6 +21,9 @@
 | CHATWOOT_DAYS_LIMIT_IMPORT_MESSAGES | 180 | dormant while import is false |
 | CHATWOOT_IGNORE_JIDS | @g.us | ALL groups never mirrored (live + import) |
 | CHATWOOT_CONVERSATION_PENDING | true | new conversations land in pending/unassigned queue (operator chatbot workflow), since 2026-10-26 |
+| CHATWOOT_MESSAGE_DELETE | true | two-way delete sync via durable links, since 2026-10-26 |
+| CHATWOOT_MESSAGE_READ | true | marks latest unread inbound WA message read AFTER an agent reply (never on open); WA receipts update Chatwoot last_seen, since 2026-10-26 |
+| CHATWOOT_SIGN_MSG | true | TRIAL: agent-name prefix on outbound WA replies (delimiter default two newlines); operator may disable |
 
 ## Topology
 
@@ -53,6 +56,7 @@
   CHATWOOT_MESSAGE_READ / CHATWOOT_MESSAGE_DELETE / CHATWOOT_SIGN_MSG (all
   default: off/off/off).
 
+- 2026-10-26: enabled CHATWOOT_CONVERSATION_PENDING (chatbot triage queue), CHATWOOT_MESSAGE_DELETE (two-way delete sync), CHATWOOT_MESSAGE_READ (read-on-reply only — clarif. with operator: no read-on-open), CHATWOOT_SIGN_MSG (trial, agent signature).
 ## Rules for agents working on this integration
 
 - NEVER enable CHATWOOT_IMPORT_MESSAGES without explicit operator request;
