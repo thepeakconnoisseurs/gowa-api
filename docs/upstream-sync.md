@@ -29,6 +29,7 @@ upstream. Anything not on this list should follow upstream.
 | `.gitignore` | UNION | local entries `.agents`, `_bmad` (note: `.claude`, `src/gowa` etc. already exist upstream) |
 | `.github/workflows/build-custom-dockerhub.yaml` | FULL local | Custom fork CI: builds and pushes `peakwine/gowa-api` (linux/amd64) to DockerHub ONLY. Requires repo secrets DOCKERHUB_USERNAME / DOCKERHUB_TOKEN. Upstream never ships this filename. |
 | `docs/ban-risk-mitigation.md` | FULL local | Ban-risk guide for the unofficial WhatsApp surface (verified code mechanics, config snapshot, caller pacing rules). Upstream never ships this filename. |
+| `docs/chatwoot-integration-status.md` | FULL local | Living operational status of the Chatwoot integration (config snapshot, topology, incident log, agent rules). Update on every integration change. |
 | `docs/*.md` generated set (index, project-overview, architecture, api-contracts-gowa, data-models-gowa, source-tree-analysis, component-inventory, development-guide, deployment-guide, project-scan-report.json) | FULL local | Identifier snapshot of the fork's customized state (committed `b34f816`). Upstream never has these filenames; keep them on conflicts. |
 | `src/.env` | never in git | gitignored; never commit, never overwrite |
 
