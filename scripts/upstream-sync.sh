@@ -9,7 +9,7 @@ cd "$(git rev-parse --show-toplevel)"
 PROTECTED_PATHS=(docker-compose.yml .github/workflows/build-custom-dockerhub.yaml)
 
 # .gitignore is union-merged: these local entries must survive every sync.
-REQUIRED_GITIGNORE_ENTRIES=(".claude" ".agents" "_bmad")
+REQUIRED_GITIGNORE_ENTRIES=(".claude" ".agents" "_bmad*" ".gemini/" ".codex/")
 
 verify() {
   local fail=0
@@ -20,9 +20,11 @@ verify() {
     || { echo "VERIFY FAIL: custom CI workflow missing or lost its image name"; fail=1; }
   grep -q 'WHATSAPP_PROXY' docs/ban-risk-mitigation.md || { echo "VERIFY FAIL: ban-risk mitigation guide missing"; fail=1; }
   grep -q 'CHATWOOT_IGNORE_JIDS' docs/chatwoot-integration-status.md || { echo "VERIFY FAIL: chatwoot integration status doc missing"; fail=1; }
+  grep -q '^## Upstream sync (custom fork)' AGENTS.md || { echo "VERIFY FAIL: AGENTS.md lost the upstream-sync section"; fail=1; }
+  grep -q '<!-- bmad:context -->' AGENTS.md || { echo "VERIFY FAIL: AGENTS.md lost its managed-block markers - re-wrap manually"; fail=1; }
   local e
   for e in "${REQUIRED_GITIGNORE_ENTRIES[@]}"; do
-    grep -qx "$e" .gitignore || { echo "VERIFY FAIL: .gitignore lost entry: $e"; fail=1; }
+    grep -qxF "$e" .gitignore || { echo "VERIFY FAIL: .gitignore lost entry: $e"; fail=1; }
   done
   [ "$fail" -eq 0 ] && echo "VERIFY OK: all custom markers intact"
   return "$fail"
@@ -42,7 +44,7 @@ fi
 echo "== 2/6 upstream changes touching protected files since ${BASE:0:8} =="
 git diff --name-only "$BASE" upstream/main -- "${PROTECTED_PATHS[@]}" .gitignore | sed 's/^/  upstream changed: /' || true
 
-echo "== 3/6 incoming upstream commits (head -30) =="
+echo "== 3/6 incoming upstream commits (head-30) =="
 git log --oneline "HEAD..upstream/main" | head -30
 
 echo "== 4/6 merge --no-ff --no-commit =="
@@ -57,13 +59,21 @@ echo "== 5/6 enforce local authority on protected files (mandatory even when cle
 git restore --source=HEAD --staged --worktree -- "${PROTECTED_PATHS[@]}"
 MISSING=()
 for e in "${REQUIRED_GITIGNORE_ENTRIES[@]}"; do
-  grep -qx "$e" .gitignore || MISSING+=("$e")
+  grep -qxF "$e" .gitignore || MISSING+=("$e")
 done
 if [ "${#MISSING[@]}" -gt 0 ]; then
   printf '\n# local custom entries (kept by scripts/upstream-sync.sh)\n' >> .gitignore
   printf '%s\n' "${MISSING[@]}" >> .gitignore
   git add .gitignore
   echo "  re-appended .gitignore entries: ${MISSING[*]}"
+fi
+
+# AGENTS.md: union semantics - upstream actively maintains this file, so a clean
+# merge can still drop our fork-owned sections.
+if ! grep -q '^## Upstream sync (custom fork)' AGENTS.md; then
+  git show HEAD:AGENTS.md | sed -n '/^## Upstream sync (custom fork)/,$p' >> AGENTS.md
+  git add AGENTS.md
+  echo "  re-appended AGENTS.md upstream-sync section"
 fi
 
 echo "== 6/6 verification gate =="

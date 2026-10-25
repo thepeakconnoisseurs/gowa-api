@@ -26,8 +26,9 @@ upstream. Anything not on this list should follow upstream.
 | Path | Local authority | What must survive every sync |
 |---|---|---|
 | `docker-compose.yml` | FULL local | `container_name: gowa-api`, image tag `gowa-api:latest`, bind `127.0.0.1:3500:3000`, networks `n8n-tpc` (external) + `gowa-api` (bridge), json-file logging caps |
-| `.gitignore` | UNION | local entries `.agents`, `_bmad` (note: `.claude`, `src/gowa` etc. already exist upstream) |
+| `.gitignore` | UNION | local entries `.agents`, `_bmad*`, `.gemini/`, `.codex/` (note: `.claude`, `src/gowa` etc. already exist upstream) |
 | `.github/workflows/build-custom-dockerhub.yaml` | FULL local | Custom fork CI: builds and pushes `peakwine/gowa-api` (linux/amd64) to DockerHub ONLY. Requires repo secrets DOCKERHUB_USERNAME / DOCKERHUB_TOKEN. Upstream never ships this filename. |
+| `AGENTS.md` (root) | Fork-owned sections | Union semantics: upstream improvements to shared sections are accepted, but the `<!-- bmad:context -->` markers and the `## Upstream sync (custom fork)` section must survive every merge; `scripts/upstream-sync.sh` re-appends the sync section and the gate verifies both markers |
 | `docs/ban-risk-mitigation.md` | FULL local | Ban-risk guide for the unofficial WhatsApp surface (verified code mechanics, config snapshot, caller pacing rules). Upstream never ships this filename. |
 | `docs/chatwoot-integration-status.md` | FULL local | Living operational status of the Chatwoot integration (config snapshot, topology, incident log, agent rules). Update on every integration change. |
 | `docs/*.md` generated set (index, project-overview, architecture, api-contracts-gowa, data-models-gowa, source-tree-analysis, component-inventory, development-guide, deployment-guide, project-scan-report.json) | FULL local | Identifier snapshot of the fork's customized state (committed `b34f816`). Upstream never has these filenames; keep them on conflicts. |
@@ -69,13 +70,18 @@ merge reports "Automatic merge went well".
    (upstream is authoritative for everything not in the inventory).
 5. **Restore local authority (MANDATORY, even if step 4 was clean):**
    `git restore --source=HEAD --staged --worktree -- docker-compose.yml`
-   For `.gitignore`: keep the merged result, but re-append any of
-   `.agents`, `_bmad` that went missing (union semantics).
+   For `.gitignore`: keep the merged result, but re-append any of the
+   local union entries (`.agents`, `_bmad*`, `.gemini/`, `.codex/`) that
+   went missing. For root `AGENTS.md`: keep the merged result, but
+   re-append the `## Upstream sync (custom fork)` section if the merge
+   dropped it.
 6. **Verification gate (MANDATORY, before committing):**
    - `grep '127.0.0.1:3500:3000' docker-compose.yml`
    - `grep 'n8n-tpc' docker-compose.yml`
    - `grep 'container_name: gowa-api' docker-compose.yml`
-   - `grep -x '.agents' .gitignore && grep -x '_bmad' .gitignore`
+   - `grep -x '.agents' .gitignore && grep -xF '_bmad*' .gitignore`
+   - `grep '^## Upstream sync (custom fork)' AGENTS.md`
+   - `grep '<!-- bmad:context -->' AGENTS.md`
    Any miss -> fix or abort; do NOT commit a failing state.
 7. **Commit** the merge; the message must state that local customizations
    were preserved and list any upstream changes to protected files that
@@ -97,8 +103,8 @@ merge reports "Automatic merge went well".
 When you add a NEW locally customized file, you MUST in the same change:
 add it to the inventory table, add it to `PROTECTED_PATHS` (or the
 `.gitignore` union list) in `scripts/upstream-sync.sh`, and add a
-verification marker. An inventory entry without an enforced marker is a
-rule that will be violated eventually.
+verification marker. An inventory entry without an enforced marker is
+a rule that will be violated eventually.
 
 ## Rollback
 

@@ -5,7 +5,12 @@ main.exe
 src/gowa
 .claude
 .agents
-_bmad
+_bmad*
+
+# AI agent tool dirs (defensive; not currently in use)
+.gemini/
+.codex/
+
 # Build artifacts
 src/pkged.go
 

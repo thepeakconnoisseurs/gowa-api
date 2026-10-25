@@ -1,8 +1,18 @@
+<!-- bmad:context -->
+<!-- Verified 2026-10-26 against 2c55ac8. Managed by bmad-project-context; edits inside this block are replaced on refresh. Keep anything you want preserved outside the markers. -->
+
 # Working on GOWA
 
 GOWA is a Go WhatsApp API server using whatsmeow, Fiber, and SQLite. The Go module
 and local runtime directory are `src/`. `rest` also mounts MCP at `/mcp` when
 enabled; both transports share the same device manager and usecases.
+
+## Policy
+
+- Never push to `origin` without explicit user approval.
+- All Go code follows the official Go style guides — Effective Go and
+  Go Code Review Comments (go.dev/wiki/CodeReviewComments); `gofmt`/`go vet`
+  clean is the floor, not the bar.
 
 ## Working scope and completion
 
@@ -31,8 +41,16 @@ enabled; both transports share the same device manager and usecases.
 - Chatwoot routing, live sync, and history: [Chatwoot infrastructure](src/infrastructure/chatwoot/AGENTS.md).
   Setup or routing-mode changes: [configuration](docs/chatwoot.md).
   Direct Postgres changes: [scoped guide](src/infrastructure/chatwoot/pgimport/AGENTS.md).
-- Embedded browser UI: `src/views/components/` and `src/views/index.html`. These are
-  plain Vue 3 modules loaded from CDN, with Fomantic UI and `[[`, `]]` delimiters.
+- Update [Chatwoot integration status](docs/chatwoot-integration-status.md) on every
+  Chatwoot integration change; it is the living operational log and the sync gate
+  checks it.
+- Changing send behavior, rate limits, or WhatsApp network calls? Read
+  [the ban-risk guide](docs/ban-risk-mitigation.md) first — verified pacing rules
+  for the unofficial WhatsApp surface.
+- Browser UI: the `gowa-ui` dashboard — a separate project released as one
+  self-contained HTML file, downloaded and cached at runtime by
+  `src/infrastructure/uiasset/` (repo, asset name, and optional SHA-256 pin live in
+  `src/config/settings.go`); no UI source lives in this repo.
 - Startup and configuration: `src/cmd/root.go`, `src/cmd/rest.go`,
   `src/cmd/helpers.go`, `src/config/settings.go`, and `src/.env.example`. Configuration
   and service wiring use package globals; flags override env/Viper and `.env` defaults.
@@ -59,14 +77,8 @@ enabled; both transports share the same device manager and usecases.
 
 ## Local commands and validation
 
-Run Go commands from `src/`; select checks for the affected behavior:
-
-```sh
-go test ./path/to/affected/package/...
-go test ./...
-go vet ./...
-go build -o whatsapp .
-```
+Run Go commands from `src/` — `go test ./path/to/affected/package/...` for the
+affected behavior, or `go test ./...`, `go vet ./...`, `go build -o whatsapp .`.
 
 Choose checks for the changed behavior. Use the full suite for shared contracts,
 startup, or broad changes. After relevant checks pass, repeat or broaden them only
@@ -88,12 +100,14 @@ This `main` is a customized fork of `aldinokemal/go-whatsapp-web-multidevice`
 (remote `upstream`; team fork is `origin`). Before any `fetch`/`merge`/`pull`
 from `upstream`, follow [docs/upstream-sync.md](docs/upstream-sync.md) exactly,
 or run `scripts/upstream-sync.sh`. Core rule: locally customized files
-(`docker-compose.yml` fully; `.gitignore` entries `.agents`, `_bmad`; the custom CI `.github/workflows/build-custom-dockerhub.yaml`; the
-generated `docs/` knowledge set) MUST keep the local version through every
-upstream merge — a clean auto-merge can still silently take the upstream side
-when only upstream changed a file since the last merge, so the restore and
-marker-verification steps are mandatory even without conflicts. Forbidden:
-`-X theirs/-X ours`, `checkout upstream/main -- <path>`, `reset --hard`,
-rebasing `main` onto upstream, force-push, and pushing to `upstream` (read-only).
-When adding a new customized file, update the inventory and the script markers
-in the same change.
+(`docker-compose.yml` fully; `.gitignore` entries `.agents`, `_bmad*`; the custom CI
+`.github/workflows/build-custom-dockerhub.yaml`; the generated `docs/` knowledge set)
+MUST keep the local version through every upstream merge — a clean auto-merge can
+still silently take the upstream side when only upstream changed a file since the
+last merge, so the restore and marker-verification steps are mandatory even without
+conflicts. Forbidden: `-X theirs/-X ours`, `checkout upstream/main -- <path>`,
+`reset --hard`, rebasing `main` onto upstream, force-push, and pushing to
+`upstream` (read-only). When adding a new customized file, update the inventory
+and the script markers in the same change.
+
+<!-- /bmad:context -->
