@@ -58,6 +58,7 @@
 
 - 2026-10-26: enabled CHATWOOT_CONVERSATION_PENDING (chatbot triage queue), CHATWOOT_MESSAGE_DELETE (two-way delete sync), CHATWOOT_MESSAGE_READ (read-on-reply only — clarif. with operator: no read-on-open), CHATWOOT_SIGN_MSG (trial, agent signature).
 - 2026-10-26: SIGN_MSG trial rejected (operator disliked the prefix) - disabled again. MESSAGE_DELETE and MESSAGE_READ stay enabled.
+- 2026-10-26: purged all 294 backfill conversations from inbox 5 via Chatwoot API (strict per-record inbox_id==5 verification; two passes because of Chatwoot 429 rate limiting - use ~1 delete/sec with backoff). Contacts preserved. Inbox 5 is now clean for live traffic.
 ## Rules for agents working on this integration
 
 - NEVER enable CHATWOOT_IMPORT_MESSAGES without explicit operator request;
