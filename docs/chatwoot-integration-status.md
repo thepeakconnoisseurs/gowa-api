@@ -23,7 +23,7 @@
 | CHATWOOT_CONVERSATION_PENDING | true | new conversations land in pending/unassigned queue (operator chatbot workflow), since 2026-10-26 |
 | CHATWOOT_MESSAGE_DELETE | true | two-way delete sync via durable links, since 2026-10-26 |
 | CHATWOOT_MESSAGE_READ | true | marks latest unread inbound WA message read AFTER an agent reply (never on open); WA receipts update Chatwoot last_seen, since 2026-10-26 |
-| CHATWOOT_SIGN_MSG | true | TRIAL: agent-name prefix on outbound WA replies (delimiter default two newlines); operator may disable |
+| CHATWOOT_SIGN_MSG | false | TRIAL 2026-10-26 rejected by operator (prefix disliked); keep off |
 
 ## Topology
 
@@ -57,6 +57,7 @@
   default: off/off/off).
 
 - 2026-10-26: enabled CHATWOOT_CONVERSATION_PENDING (chatbot triage queue), CHATWOOT_MESSAGE_DELETE (two-way delete sync), CHATWOOT_MESSAGE_READ (read-on-reply only — clarif. with operator: no read-on-open), CHATWOOT_SIGN_MSG (trial, agent signature).
+- 2026-10-26: SIGN_MSG trial rejected (operator disliked the prefix) - disabled again. MESSAGE_DELETE and MESSAGE_READ stay enabled.
 ## Rules for agents working on this integration
 
 - NEVER enable CHATWOOT_IMPORT_MESSAGES without explicit operator request;
