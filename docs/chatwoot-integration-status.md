@@ -20,6 +20,7 @@
 | CHATWOOT_IMPORT_MESSAGES | false | DISABLED after incident (see below) |
 | CHATWOOT_DAYS_LIMIT_IMPORT_MESSAGES | 180 | dormant while import is false |
 | CHATWOOT_IGNORE_JIDS | @g.us | ALL groups never mirrored (live + import) |
+| CHATWOOT_CONVERSATION_PENDING | true | new conversations land in pending/unassigned queue (operator chatbot workflow), since 2026-10-26 |
 
 ## Topology
 
