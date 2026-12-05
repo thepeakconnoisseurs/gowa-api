@@ -169,6 +169,15 @@
   next operator session. Validation at merge time: go vet clean, full go test suite
   green (in golang:1.26-alpine3.23 container; pkg/utils initially failed only due
   to a read-only source mount, passed on re-run), AppVersion now v9.12.0.
+- 2026-12-06 (deploy): pushed main 0e0e639..8d8c1db to origin; CI build-custom-dockerhub
+  run 47567045091 built and pushed peakwine/gowa-api:latest (3m25s); host redeployed
+  via docker compose pull + up -d. Found the service had been DOWN since ~2026-11-04
+  (container absent, session DBs last touched 2026-11-04; restart policy on-failure
+  did not survive whatever removed the container). Verified: container Up,
+  /app/info reports v9.12.0, chatwoot_enabled true, port 127.0.0.1:3500 bound,
+  dashboard asset v1.12.0. OPEN: device peakwine session was deleted during the
+  outage - operator must re-pair via QR (dashboard /app/login, device peakwine);
+  after re-pair, verify inbox-5 live sync and the v9.12.0 env watchpoints above.
 
 ## Rules for agents working on this integration
 
