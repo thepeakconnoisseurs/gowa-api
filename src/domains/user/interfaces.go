@@ -9,6 +9,7 @@ type IUserInfo interface {
 	Info(ctx context.Context, request InfoRequest) (response InfoResponse, err error)
 	IsOnWhatsApp(ctx context.Context, request CheckRequest) (response CheckResponse, err error)
 	BusinessProfile(ctx context.Context, request BusinessProfileRequest) (response BusinessProfileResponse, err error)
+	SubscribePresence(ctx context.Context, request SubscribePresenceRequest) (response SubscribePresenceResponse, err error)
 }
 
 // IUserProfile handles user profile operations
@@ -25,9 +26,23 @@ type IUserListing interface {
 	MyListContacts(ctx context.Context) (response MyListContactsResponse, err error)
 }
 
+// IUserContactsDetailed is an optional capability of a user usecase: it is kept
+// out of IUserListing so existing implementations of IUserUsecase still compile.
+// GET /user/my/contacts/detailed is registered only when the service has it.
+type IUserContactsDetailed interface {
+	MyListContactsDetailed(ctx context.Context) (response MyListContactsDetailedResponse, err error)
+}
+
 // IUserPrivacy handles user privacy operations
 type IUserPrivacy interface {
 	MyPrivacySetting(ctx context.Context) (response MyPrivacySettingResponse, err error)
+}
+
+// IUserBlocklist handles the account's WhatsApp block list
+type IUserBlocklist interface {
+	MyBlocklist(ctx context.Context) (response BlocklistResponse, err error)
+	Block(ctx context.Context, request BlockRequest) (response BlocklistResponse, err error)
+	Unblock(ctx context.Context, request BlockRequest) (response BlocklistResponse, err error)
 }
 
 // IUserUsecase combines all user interfaces for backward compatibility

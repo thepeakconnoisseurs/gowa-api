@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	domainMessage "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/message"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mau.fi/whatsmeow"
@@ -16,6 +17,9 @@ import (
 
 func newLinkPreviewPage(t *testing.T) string {
 	t.Helper()
+	// Preview fetches refuse loopback. This fixture is an httptest server, so
+	// the address check is disabled for the test and restored afterward.
+	t.Cleanup(utils.AllowUntrustedLoopbackForTest())
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		_, _ = w.Write([]byte(`<html><head><title>Countdown</title><meta property="og:title" content="Countdown"><meta name="description" content="Live timer"></head><body></body></html>`))
@@ -61,6 +65,8 @@ func TestUpdateMessageWithLinkSendsPreviewAndStoresSentText(t *testing.T) {
 
 	ext := edited().GetExtendedTextMessage()
 	require.NotNil(t, ext, "a link edit must be sent as an ExtendedTextMessage")
+	require.NotNil(t, ext.PreviewType, "the preview type must be set explicitly")
+	assert.Equal(t, waE2E.ExtendedTextMessage_NONE, ext.GetPreviewType())
 	assert.Equal(t, "09:59\n"+link, ext.GetText())
 	assert.Equal(t, link, ext.GetMatchedText())
 	assert.Equal(t, "Countdown", ext.GetTitle())

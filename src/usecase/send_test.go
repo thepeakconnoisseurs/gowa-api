@@ -3,6 +3,7 @@ package usecase
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"image"
 	"image/jpeg"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	domainChatStorage "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chatstorage"
@@ -22,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"google.golang.org/protobuf/proto"
 )
@@ -57,6 +60,69 @@ func TestOpenImageForSendAppliesEXIFOrientationForHD(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 3, got.Bounds().Dx())
 	assert.Equal(t, 2, got.Bounds().Dy())
+}
+
+func TestPrepareVideoCleansUpPrivateUploadOnFailure(t *testing.T) {
+	directory := t.TempDir()
+	t.Setenv("TMPDIR", directory)
+	t.Setenv("TMP", directory)
+	t.Setenv("PATH", t.TempDir()) // Fail after the private source has been saved.
+
+	upload, cleanup, err := utils.NewMultipartFile("video", "private.mp4", "video/mp4", strings.NewReader("private bytes"))
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
+	_, err = prepareVideoForSend(context.Background(), domainSend.VideoRequest{Video: upload})
+	require.ErrorContains(t, err, "ffmpeg not installed")
+	files, err := os.ReadDir(directory)
+	require.NoError(t, err)
+	require.Empty(t, files)
+}
+
+func TestPrepareVideoReadsMediaBeforeCleanup(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg is required to generate and prepare the video")
+	}
+	original, err := exec.CommandContext(t.Context(), "ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "color=size=48x32:rate=2", "-t", "2", "-c:v", "rawvideo", "-f", "avi", "pipe:1").Output()
+	require.NoError(t, err)
+	directory := t.TempDir()
+	t.Setenv("TMPDIR", directory)
+	t.Setenv("TMP", directory)
+	upload, cleanup, err := utils.NewMultipartFile("video", "private.avi", "video/avi", bytes.NewReader(original))
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
+
+	video, err := prepareVideoForSend(context.Background(), domainSend.VideoRequest{Video: upload})
+	require.NoError(t, err)
+	require.Equal(t, original, video.data)
+	_, err = png.Decode(bytes.NewReader(video.thumbnail))
+	require.NoError(t, err)
+	if _, err := exec.LookPath("ffprobe"); err == nil {
+		require.EqualValues(t, 48, video.metadata.Width)
+		require.EqualValues(t, 32, video.metadata.Height)
+	}
+	files, err := os.ReadDir(directory)
+	require.NoError(t, err)
+	require.Empty(t, files)
+}
+
+func TestImageMessageForUpload(t *testing.T) {
+	src := image.NewRGBA(image.Rect(0, 0, 180, 90))
+	var pngFile bytes.Buffer
+	require.NoError(t, png.Encode(&pngFile, src))
+
+	msg, err := imageMessageForUpload(pngFile.Bytes(), src)
+	require.NoError(t, err)
+	require.Equal(t, "image/png", msg.GetMimetype())
+	require.EqualValues(t, pngFile.Len(), msg.GetFileLength())
+	require.EqualValues(t, 180, msg.GetWidth())
+	require.EqualValues(t, 90, msg.GetHeight())
+	thumb, err := jpeg.Decode(bytes.NewReader(msg.GetJPEGThumbnail()))
+	require.NoError(t, err)
+	require.Equal(t, image.Rect(0, 0, 100, 50), thumb.Bounds())
+
+	original, err := imageMessageForUpload(pngFile.Bytes(), nil)
+	require.NoError(t, err)
+	require.Nil(t, original.GetJPEGThumbnail())
 }
 
 func TestSaveProcessedImageUsesJPEGForHDPNG(t *testing.T) {
@@ -116,6 +182,36 @@ func TestPrepareImageForSendSelectsRequestedQuality(t *testing.T) {
 			assert.Equal(t, tt.wantProcessed, processed)
 		})
 	}
+}
+
+func TestPrepareImageForSendCompressCapsNarrowSource(t *testing.T) {
+	narrow := image.NewRGBA(image.Rect(0, 0, 1, 8192))
+	got, processed := prepareImageForSend(narrow, true, false)
+	require.True(t, processed)
+	require.LessOrEqual(t, got.Bounds().Dx(), compressedImageMaxEdge)
+	require.LessOrEqual(t, got.Bounds().Dy(), hdImageMaxEdge)
+	require.LessOrEqual(t, got.Bounds().Dx()*got.Bounds().Dy(), compressedImageMaxEdge*hdImageMaxEdge)
+
+	photo := image.NewRGBA(image.Rect(0, 0, 3000, 1500))
+	got, processed = prepareImageForSend(photo, true, false)
+	require.True(t, processed)
+	assert.Equal(t, 600, got.Bounds().Dx())
+	assert.Equal(t, 300, got.Bounds().Dy())
+
+	// A portrait screenshot keeps the 600 px width, as the fixed-width resize did.
+	portrait := image.NewRGBA(image.Rect(0, 0, 1080, 2340))
+	got, processed = prepareImageForSend(portrait, true, false)
+	require.True(t, processed)
+	assert.Equal(t, 600, got.Bounds().Dx())
+	assert.Equal(t, 1300, got.Bounds().Dy())
+}
+
+func TestVideoThumbnailFFmpegArgsFitInsideBox(t *testing.T) {
+	args := videoThumbnailFFmpegArgs("clip.mp4", "frame.png")
+	assert.Contains(t, args, "scale=100:512:force_original_aspect_ratio=decrease")
+	assert.NotContains(t, args, "scale=100:-1")
+	joined := strings.Join(args, " ")
+	assert.NotContains(t, joined, "100:0")
 }
 
 func TestBuildHDVideoFFmpegArgsUses1280BoundingBoxWithoutUpscaling(t *testing.T) {
@@ -301,6 +397,37 @@ func TestPersistSentPollDefinitionStoresReadableOptions(t *testing.T) {
 	assert.NotEmpty(t, repo.definition.Options[1].Hash)
 }
 
+func TestBuildDocumentMessageMIME(t *testing.T) {
+	withSendItemsDir(t)
+	pdf := pdfWithMediaBox(100, 100)
+	req := domainSend.FileRequest{MIMEType: "application/pdf", Caption: "invoice"}
+	hash := sha256.Sum256(pdf)
+	upload := whatsmeow.UploadResponse{URL: "https://example.org/fixture", DirectPath: "/fixture", FileSHA256: hash[:], FileLength: uint64(len(pdf))}
+	msg := buildDocumentMessage(req, "report.txt", pdf, upload)
+	assert.Equal(t, "application/pdf", msg.GetMimetype())
+	assert.Equal(t, "report.txt", msg.GetTitle())
+	assert.Equal(t, "report.txt", msg.GetFileName())
+	assert.Equal(t, uint64(len(pdf)), msg.GetFileLength())
+	assert.Equal(t, hash[:], msg.GetFileSHA256())
+	assert.Equal(t, upload.URL, msg.GetURL())
+	assert.Equal(t, upload.DirectPath, msg.GetDirectPath())
+	assert.Equal(t, req.Caption, msg.GetCaption())
+
+	url := "https://example.com/report.txt"
+	req.FileURL = &url
+	msg = buildDocumentMessage(req, "report.txt", pdf, whatsmeow.UploadResponse{})
+	assert.Equal(t, "text/plain; charset=utf-8", msg.GetMimetype())
+
+	msg = buildDocumentMessage(domainSend.FileRequest{}, "report", pdf, whatsmeow.UploadResponse{})
+	assert.Equal(t, "application/pdf", msg.GetMimetype())
+
+	var pngFile bytes.Buffer
+	require.NoError(t, png.Encode(&pngFile, image.NewRGBA(image.Rect(0, 0, 2, 2))))
+	msg = buildDocumentMessage(domainSend.FileRequest{MIMEType: "image/png"}, "scan.pdf", pngFile.Bytes(), whatsmeow.UploadResponse{})
+	_, err := jpeg.Decode(bytes.NewReader(msg.GetJPEGThumbnail()))
+	require.NoError(t, err)
+}
+
 func TestResolveDocumentMIME(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -406,7 +533,7 @@ func TestMergeReplyContextAddsQuoteFields(t *testing.T) {
 
 	deviceID := "6289605618749@s.whatsapp.net"
 	ctx := whatsapp.ContextWithDevice(context.Background(), whatsapp.NewDeviceInstance(deviceID, nil, nil))
-	got := service.mergeReplyContext(ctx, contextInfo, &replyID)
+	got := service.mergeReplyContext(ctx, contextInfo, &replyID, types.JID{})
 
 	if got != contextInfo {
 		t.Fatal("expected existing context info to be reused")
@@ -428,6 +555,55 @@ func TestMergeReplyContextAddsQuoteFields(t *testing.T) {
 	}
 }
 
+func TestMergeReplyContextChecksActualChatwootRecipient(t *testing.T) {
+	const requested = "5500912345678@s.whatsapp.net"
+	recipient := types.NewJID("550012345678", types.DefaultUserServer)
+	ctx := whatsapp.WithChatwootQuote(t.Context(), recipient.String())
+	replyID := "previous"
+	row := &domainChatStorage.Message{ChatJID: requested}
+	service := serviceSend{chatStorageRepo: &replyMessageRepo{message: row}}
+	require.Nil(t, service.mergeReplyContext(ctx, nil, &replyID, recipient))
+	row.ChatJID = recipient.String()
+	require.Equal(t, replyID, service.mergeReplyContext(ctx, nil, &replyID, recipient).GetStanzaID())
+}
+
+func TestMergeReplyContextPrivateReplyCarriesGroupRemoteJID(t *testing.T) {
+	replyID := "3EB089B9D6ADD58153C561"
+	group := "120363025555555555@g.us"
+	author := types.NewJID("628123456789", types.DefaultUserServer)
+
+	tests := []struct {
+		name       string
+		chatJID    string
+		recipient  types.JID
+		wantRemote string
+	}{
+		{name: "group message quoted in the author's chat", chatJID: group, recipient: author, wantRemote: group},
+		{name: "group message quoted in the same group", chatJID: group, recipient: types.NewJID("120363025555555555", types.GroupServer)},
+		{name: "1:1 message stored under the LID", chatJID: "123456789012345@lid", recipient: author},
+		{name: "1:1 message in the same chat", chatJID: author.String(), recipient: author},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			service := serviceSend{chatStorageRepo: &replyMessageRepo{message: &domainChatStorage.Message{
+				ChatJID: tt.chatJID,
+				Sender:  author.String(),
+				Content: "quoted message body",
+			}}}
+
+			got := service.mergeReplyContext(context.Background(), nil, &replyID, tt.recipient)
+
+			if got.GetRemoteJID() != tt.wantRemote {
+				t.Fatalf("expected remote JID %q, got %q", tt.wantRemote, got.GetRemoteJID())
+			}
+			if got.GetStanzaID() != replyID {
+				t.Fatalf("expected stanza ID %q, got %q", replyID, got.GetStanzaID())
+			}
+		})
+	}
+}
+
 func TestMergeReplyContextPreservesExistingContext(t *testing.T) {
 	replyID := "3EB089B9D6ADD58153C561"
 	repo := &replyMessageRepo{
@@ -444,7 +620,7 @@ func TestMergeReplyContextPreservesExistingContext(t *testing.T) {
 		MentionedJID:    []string{"628999999999@s.whatsapp.net"},
 	}
 
-	got := service.mergeReplyContext(context.Background(), contextInfo, &replyID)
+	got := service.mergeReplyContext(context.Background(), contextInfo, &replyID, types.JID{})
 
 	if !got.GetIsForwarded() {
 		t.Fatal("expected forwarded flag to be preserved")
@@ -498,7 +674,7 @@ func TestMergeReplyContextLeavesExistingContextWhenReplyUnavailable(t *testing.T
 				err:     tt.err,
 			}}
 
-			got := service.mergeReplyContext(context.Background(), contextInfo, tt.replyID)
+			got := service.mergeReplyContext(context.Background(), contextInfo, tt.replyID, types.JID{})
 
 			if got != contextInfo {
 				t.Fatal("expected existing context info to be reused")
@@ -539,10 +715,10 @@ func TestSendForwardMessageNotFound(t *testing.T) {
 
 func TestForwardDurationOptionExplicitZero(t *testing.T) {
 	zero := 0
-	got := forwardDurationOption(serviceSend{}, domainSend.ForwardRequest{
+	got := forwardDurationOption(context.Background(), serviceSend{}, domainSend.ForwardRequest{
 		Phone:    "628123456789@s.whatsapp.net",
 		Duration: &zero,
-	})
+	}, types.NewJID("628123456789", types.DefaultUserServer))
 	if got == nil || *got != 0 {
 		t.Fatalf("expected explicit duration 0 to be honored, got %v", got)
 	}
@@ -589,7 +765,7 @@ func TestMergeReplyContextNormalizesALegacyDeviceSuffixedSender(t *testing.T) {
 
 	ctx := whatsapp.ContextWithDevice(context.Background(),
 		whatsapp.NewDeviceInstance("6289605618749@s.whatsapp.net", nil, nil))
-	got := service.mergeReplyContext(ctx, &waE2E.ContextInfo{}, &replyID)
+	got := service.mergeReplyContext(ctx, &waE2E.ContextInfo{}, &replyID, types.JID{})
 
 	if got.GetParticipant() != "628123456789@s.whatsapp.net" {
 		t.Fatalf("expected the stored sender to be normalized, got %q", got.GetParticipant())
@@ -607,7 +783,7 @@ func TestMergeReplyContextPassesThroughAnUnparseableSender(t *testing.T) {
 
 	ctx := whatsapp.ContextWithDevice(context.Background(),
 		whatsapp.NewDeviceInstance("6289605618749@s.whatsapp.net", nil, nil))
-	got := service.mergeReplyContext(ctx, &waE2E.ContextInfo{}, &replyID)
+	got := service.mergeReplyContext(ctx, &waE2E.ContextInfo{}, &replyID, types.JID{})
 
 	if got.GetParticipant() != "not-a-jid" {
 		t.Fatalf("expected the raw sender to survive, got %q", got.GetParticipant())
@@ -626,4 +802,18 @@ func TestWithAllowReshare(t *testing.T) {
 	assert.Same(t, existing, got)
 	assert.Equal(t, []string{"628123456789@s.whatsapp.net"}, got.GetMentionedJID())
 	assert.True(t, got.GetFeatureEligibilities().GetCanBeReshared())
+}
+
+func TestSentMessageDeviceKeepsTheSendingAccountAfterRepair(t *testing.T) {
+	first := types.NewADJID("15550100001", types.WhatsAppDomain, 11)
+	second := types.NewADJID("15550100002", types.WhatsAppDomain, 12)
+	client := whatsmeow.NewClient(&store.Device{ID: &first}, nil)
+	slot := whatsapp.NewDeviceInstance("sales", client, nil)
+	sender := sentMessageDevice(whatsapp.ContextWithDevice(t.Context(), slot), client)
+
+	slot.SetClient(whatsmeow.NewClient(&store.Device{ID: &second}, nil))
+	storeCtx := whatsapp.ContextWithDevice(t.Context(), sender)
+	require.Equal(t, first.ToNonAD().String(), deviceIDFromContext(storeCtx))
+	require.Equal(t, "sales", sender.ID())
+	require.Same(t, client, whatsapp.ClientFromContext(storeCtx))
 }

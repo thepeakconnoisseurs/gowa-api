@@ -1,8 +1,11 @@
 package rest
 
 import (
+	"context"
+
 	domainUser "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/user"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/whatsapp"
+	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/utils"
 	"github.com/gofiber/fiber/v3"
 )
@@ -21,10 +24,37 @@ func InitRestUser(app fiber.Router, service domainUser.IUserUsecase) User {
 	app.Get("/user/my/groups", rest.UserMyListGroups)
 	app.Get("/user/my/newsletters", rest.UserMyListNewsletter)
 	app.Get("/user/my/contacts", rest.UserMyListContacts)
+	if detailed, ok := service.(domainUser.IUserContactsDetailed); ok {
+		app.Get("/user/my/contacts/detailed", userMyListContactsDetailed(detailed))
+	}
 	app.Get("/user/check", rest.UserCheck)
+	app.Post("/user/presence/subscribe", rest.UserSubscribePresence)
 	app.Get("/user/business-profile", rest.UserBusinessProfile)
+	if blocklist, ok := service.(domainUser.IUserBlocklist); ok {
+		app.Get("/user/my/blocklist", func(c fiber.Ctx) error {
+			ctx := whatsapp.ContextWithDevice(c.Context(), getDeviceFromCtx(c))
+			response, err := blocklist.MyBlocklist(ctx)
+			utils.PanicIfNeeded(err)
+			return c.JSON(utils.ResponseData{Status: 200, Code: "SUCCESS", Message: "Success get blocklist", Results: response})
+		})
+		app.Post("/user/block", changeBlocklist(blocklist.Block, "Success block user"))
+		app.Post("/user/unblock", changeBlocklist(blocklist.Unblock, "Success unblock user"))
+	}
 
 	return rest
+}
+
+func changeBlocklist(update func(context.Context, domainUser.BlockRequest) (domainUser.BlocklistResponse, error), message string) fiber.Handler {
+	return func(c fiber.Ctx) error {
+		var request domainUser.BlockRequest
+		if err := c.Bind().Body(&request); err != nil {
+			panic(pkgError.ValidationError("Invalid blocklist request body"))
+		}
+		ctx := whatsapp.ContextWithDevice(c.Context(), getDeviceFromCtx(c))
+		response, err := update(ctx, request)
+		utils.PanicIfNeeded(err)
+		return c.JSON(utils.ResponseData{Status: 200, Code: "SUCCESS", Message: message, Results: response})
+	}
 }
 
 func (controller *User) UserInfo(c fiber.Ctx) error {
@@ -100,6 +130,26 @@ func (controller *User) UserMyPrivacySetting(c fiber.Ctx) error {
 	})
 }
 
+func (controller *User) UserSubscribePresence(c fiber.Ctx) error {
+	var request domainUser.SubscribePresenceRequest
+	err := c.Bind().Body(&request)
+	utils.PanicIfNeeded(err)
+
+	utils.SanitizePhone(&request.Phone)
+
+	ctx := whatsapp.ContextWithDevice(c.Context(), getDeviceFromCtx(c))
+
+	response, err := controller.Service.SubscribePresence(ctx, request)
+	utils.PanicIfNeeded(err)
+
+	return c.JSON(utils.ResponseData{
+		Status:  200,
+		Code:    "SUCCESS",
+		Message: "Success subscribe to user presence",
+		Results: response,
+	})
+}
+
 func (controller *User) UserMyListGroups(c fiber.Ctx) error {
 	deviceVal := c.Locals("device")
 	ctx := c.Context()
@@ -142,6 +192,21 @@ func (controller *User) UserMyListContacts(c fiber.Ctx) error {
 		Message: "Success get list contacts",
 		Results: response,
 	})
+}
+
+func userMyListContactsDetailed(service domainUser.IUserContactsDetailed) fiber.Handler {
+	return func(c fiber.Ctx) error {
+		ctx := whatsapp.ContextWithDevice(c.Context(), getDeviceFromCtx(c))
+		response, err := service.MyListContactsDetailed(ctx)
+		utils.PanicIfNeeded(err)
+
+		return c.JSON(utils.ResponseData{
+			Status:  200,
+			Code:    "SUCCESS",
+			Message: "Success get detailed contacts",
+			Results: response,
+		})
+	}
 }
 
 func (controller *User) UserChangePushName(c fiber.Ctx) error {

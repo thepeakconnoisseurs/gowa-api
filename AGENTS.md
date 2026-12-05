@@ -14,6 +14,20 @@ enabled; both transports share the same device manager and usecases.
   Go Code Review Comments (go.dev/wiki/CodeReviewComments); `gofmt`/`go vet`
   clean is the floor, not the bar.
 
+## WhatsApp protocol verification
+
+- [whatsmeow](https://github.com/tulir/whatsmeow) is GOWA's base WhatsApp library.
+  Every agent working on WhatsApp protocol behavior must verify relevant assumptions
+  against upstream source and documentation before implementing or reviewing changes.
+- Use the version pinned in `src/go.mod` (and any applicable module replacement).
+  Inspect the matching module source or upstream revision; do not assume upstream
+  `main` matches GOWA's dependency. This applies to messages, events, JIDs, receipts,
+  presence, authentication, sessions, and protocol types.
+- Identify the upstream files or symbols checked in the work summary. If the relevant
+  source is unavailable or behavior remains uncertain, state that limitation rather
+  than claiming protocol verification. Preserve GOWA's own API contracts and
+  application behavior when integrating upstream behavior.
+
 ## Working scope and completion
 
 - Use the applicable scoped `AGENTS.md` and task-relevant source. The entry points

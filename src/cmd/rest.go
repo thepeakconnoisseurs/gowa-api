@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"context"
-	"crypto/subtle"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -26,7 +25,6 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/basicauth"
 	"github.com/gofiber/fiber/v3/middleware/cors"
 	"github.com/gofiber/fiber/v3/middleware/logger"
-	"github.com/gofiber/fiber/v3/middleware/static"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 )
@@ -41,10 +39,31 @@ var restCmd = &cobra.Command{
 
 func init() {
 	rootCmd.AddCommand(restCmd)
+	rootCmd.PersistentFlags().BoolVar(
+		&config.AppAllowUnauthenticated,
+		"allow-unauthenticated",
+		config.AppAllowUnauthenticated,
+		"expose the API without Basic Auth on a non-loopback bind (INSECURE). Use only behind a reverse proxy that authenticates clients",
+	)
+	rootCmd.PersistentFlags().StringSliceVar(
+		&config.AppTrustedOrigins,
+		"trusted-origins",
+		config.AppTrustedOrigins,
+		"extra browser origins allowed to perform state-changing requests, alongside the request host and APP_CORS_ALLOWED_ORIGINS",
+	)
+	rootCmd.PersistentFlags().BoolVar(
+		&config.ChatwootWebhookAllowUnsigned,
+		"chatwoot-webhook-allow-unsigned",
+		config.ChatwootWebhookAllowUnsigned,
+		"accept Chatwoot webhooks when no webhook secret is configured (INSECURE)",
+	)
 }
 func restServer(_ *cobra.Command, _ []string) {
 	// registerMcpOAuth depends on these values being loaded after flag parsing.
 	loadMcpOAuthEnvConfig()
+	loadHTTPHardeningConfig()
+	ensureWebhookSigningSecret()
+	enforceAuthenticationPolicy()
 	fiberConfig := fiber.Config{
 		TrustProxy: true,
 		BodyLimit:  int(config.WhatsappSettingMaxVideoSize),
@@ -62,7 +81,7 @@ func restServer(_ *cobra.Command, _ []string) {
 	// fetch media under /statics and authenticate with the headers below.
 	app.Use(newCORSMiddleware())
 
-	app.Use(config.AppBasePath+"/statics", static.New("./statics"))
+	registerStoredStatic(app)
 
 	app.Use(middleware.Recovery())
 	app.Use(middleware.RequestTimeout(middleware.DefaultRequestTimeout))
@@ -83,20 +102,30 @@ func restServer(_ *cobra.Command, _ []string) {
 		return c.Status(http.StatusServiceUnavailable).SendString("Service Unavailable")
 	})
 
-	// Chatwoot webhook - registered BEFORE basic auth middleware
-	// This allows Chatwoot to send webhooks without authentication. The handler
-	// is stateless and shared with the authenticated sync routes registered below.
+	// Chatwoot webhook - registered BEFORE basic auth middleware so Chatwoot can
+	// reach it. The handler rejects an empty effective secret unless
+	// CHATWOOT_WEBHOOK_ALLOW_UNSIGNED is set. It is shared with the
+	// authenticated sync routes registered below.
 	var chatwootHandler *rest.ChatwootHandler
 	if config.ChatwootEnabled {
 		// Auto-provision the inbox, install the per-device client registry, then
 		// start the retry worker (registry before worker — see initChatwootForwarding).
 		initChatwootForwarding(chatStorageRepo)
 
+		if config.ChatwootWebhookAllowUnsigned {
+			logrus.Warn("CHATWOOT_WEBHOOK_ALLOW_UNSIGNED is enabled: Chatwoot webhooks are accepted when the effective secret is empty. Leave this off unless the endpoint is only reachable on a trusted network.")
+		}
 		chatwootHandler = rest.NewChatwootHandler(appUsecase, sendUsecase, messageUsecase, dm, chatStorageRepo)
 		webhookPath := "/chatwoot/webhook"
 		if config.AppBasePath != "" {
 			webhookPath = config.AppBasePath + webhookPath
 		}
+		// Both webhook routes read the body before checking a secret, so refuse
+		// compressed bodies Fiber would expand up to the app BodyLimit.
+		app.Use(webhookPath, middleware.RejectCompressedBody())
+		// In front of both webhook routes: a Chatwoot-signed request is only
+		// remembered as delivered once it has been answered 2xx.
+		app.Use(webhookPath, rest.ChatwootWebhookReplayGuard())
 		app.Post(webhookPath, chatwootHandler.HandleWebhook)
 		// Per-device webhook: each device's Chatwoot inbox is configured to POST
 		// here so agent replies route deterministically to the right device.
@@ -105,8 +134,12 @@ func restServer(_ *cobra.Command, _ []string) {
 
 	// OAuth discovery/login/token routes and the OAuth-protected MCP route must
 	// be registered before the global Basic Auth middleware. When OAuth is off,
-	// this is a no-op and MCP is mounted in its historical location below.
-	oauthServer, mcpOAuthRegistered, err := registerMcpOAuth(app, dm)
+	// existing grants are reconciled and MCP is mounted in its historical location below.
+	accounts, err := parseBasicAuthAccounts(config.AppBasicAuthCredential)
+	if err != nil {
+		logrus.Fatal(err)
+	}
+	oauthServer, mcpOAuthRegistered, err := registerMcpOAuth(app, dm, accounts)
 	if err != nil {
 		logrus.Fatalln("Failed to initialize MCP OAuth: ", err.Error())
 	}
@@ -118,19 +151,16 @@ func restServer(_ *cobra.Command, _ []string) {
 		}()
 	}
 
-	if len(config.AppBasicAuthCredential) > 0 {
-		account := make(map[string]string)
-		for _, basicAuth := range config.AppBasicAuthCredential {
-			ba := strings.Split(basicAuth, ":")
-			if len(ba) != 2 {
-				logrus.Fatalln("Basic auth is not valid, please this following format <user>:<secret>")
-			}
-			account[ba[0]] = ba[1]
-		}
-
+	if len(accounts) > 0 {
 		app.Use(middleware.WebsocketQueryAuth())
-		app.Use(newBasicAuthMiddleware(account))
+		app.Use(newBasicAuthMiddleware(accounts))
 	}
+
+	// State-changing browser requests must come from a trusted origin. Routes
+	// registered above (health, stored files, Chatwoot webhooks, OAuth) are
+	// unchanged. Non-browser clients that send no Origin or Referer are still
+	// accepted.
+	app.Use(middleware.BrowserOriginGuard())
 
 	// Create base path group or use app directly
 	var apiGroup fiber.Router = app
@@ -162,13 +192,14 @@ func restServer(_ *cobra.Command, _ []string) {
 	// Basic Auth behavior; OAuth-enabled MCP was already mounted above.
 	if config.McpEnabled && !mcpOAuthRegistered {
 		uimcp.Register(apiGroup, dm, uimcp.Deps{
-			App:      appUsecase,
-			Send:     sendUsecase,
-			Schedule: scheduleUsecase,
-			Chat:     chatUsecase,
-			User:     userUsecase,
-			Message:  messageUsecase,
-			Group:    groupUsecase,
+			App:        appUsecase,
+			Send:       sendUsecase,
+			Schedule:   scheduleUsecase,
+			Chat:       chatUsecase,
+			User:       userUsecase,
+			Message:    messageUsecase,
+			Group:      groupUsecase,
+			Newsletter: newsletterUsecase,
 		})
 	}
 
@@ -319,15 +350,10 @@ func newCORSMiddleware() fiber.Handler {
 	})
 }
 
-func newBasicAuthMiddleware(accounts map[string]string) fiber.Handler {
+func newBasicAuthMiddleware(accounts basicAuthAccounts) fiber.Handler {
 	return basicauth.New(basicauth.Config{
 		Authorizer: func(username, password string, _ fiber.Ctx) bool {
-			expectedPassword, ok := accounts[username]
-			if !ok {
-				return false
-			}
-
-			return subtle.ConstantTimeCompare([]byte(password), []byte(expectedPassword)) == 1
+			return accounts.validate(username, password)
 		},
 	})
 }

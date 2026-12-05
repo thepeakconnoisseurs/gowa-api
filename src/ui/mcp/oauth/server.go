@@ -2,6 +2,7 @@ package oauth
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
@@ -131,13 +132,19 @@ func New(cfg Config, validateCredential CredentialValidator) (*Server, error) {
 	if issuer.Scheme != resource.Scheme || !strings.EqualFold(issuer.Host, resource.Host) {
 		return nil, errors.New("MCP OAuth issuer and resource must use the same public origin")
 	}
-	storageURI := strings.TrimSpace(cfg.StorageURI)
-	if storageURI == "" {
-		storageURI = defaultStorageURI
-	}
-	store, err := openStore(storageURI)
+	store, err := openStore(storageURIOrDefault(cfg.StorageURI))
 	if err != nil {
 		return nil, err
+	}
+	if cfg.Usernames != nil {
+		if err := revokeRemovedAccounts(context.Background(), store.db, cfg.Usernames); err != nil {
+			_ = store.Close()
+			return nil, fmt.Errorf("revoke grants for removed OAuth accounts: %w", err)
+		}
+		store.activeSubjects = make(map[string]bool, len(cfg.Usernames))
+		for _, username := range cfg.Usernames {
+			store.activeSubjects[username] = true
+		}
 	}
 	return &Server{
 		issuer:             issuer,
@@ -175,8 +182,11 @@ func (s *Server) RegisterPublic(app *fiber.App) {
 	app.Post(s.issuerEndpointPath("/oauth/token"), s.token)
 }
 
-// limitPublicPOSTBodies applies the OAuth cap in fasthttp immediately after
+// limitPublicPOSTBodies applies maxOAuthBodyBytes in fasthttp immediately after
 // headers are received, before the unauthenticated request body is buffered.
+// The cap is the raw on-the-wire size. Fiber decompresses Content-Encoding
+// later, inside Body and Bind, up to the separate application-wide body limit,
+// so the OAuth POST handlers reject compressed encodings before reading a body.
 func (s *Server) limitPublicPOSTBodies(app *fiber.App) {
 	paths := []string{
 		routingPathKey(s.issuerEndpointPath("/oauth/register")),
@@ -228,6 +238,14 @@ func routingPathKey(p string) string {
 	return key
 }
 
+type mcpSubjectKey struct{}
+
+// MCPSubject returns the account verified by the OAuth-enabled MCP middleware.
+func MCPSubject(ctx context.Context) string {
+	subject, _ := ctx.Value(mcpSubjectKey{}).(string)
+	return subject
+}
+
 func (s *Server) MCPAuthMiddleware(basic CredentialValidator) fiber.Handler {
 	return func(c fiber.Ctx) error {
 		scheme, credentials := splitAuthorization(c.Get(fiber.HeaderAuthorization))
@@ -240,6 +258,7 @@ func (s *Server) MCPAuthMiddleware(basic CredentialValidator) fiber.Handler {
 			if err != nil {
 				return s.mcpUnauthorized(c, basic != nil, true)
 			}
+			c.Locals(mcpSubjectKey{}, principal.Subject)
 			c.Locals("oauth_subject", principal.Subject)
 			c.Locals("oauth_client_id", principal.ClientID)
 			return c.Next()
@@ -251,6 +270,7 @@ func (s *Server) MCPAuthMiddleware(basic CredentialValidator) fiber.Handler {
 			if !ok || !basic(username, password) {
 				return s.mcpUnauthorized(c, true, false)
 			}
+			c.Locals(mcpSubjectKey{}, username)
 			return c.Next()
 		default:
 			return s.mcpUnauthorized(c, basic != nil, false)
@@ -287,6 +307,9 @@ func (s *Server) protectedResourceMetadata(c fiber.Ctx) error {
 
 func (s *Server) registerClient(c fiber.Ctx) error {
 	s.setNoStore(c)
+	if rejected, err := rejectCompressedOAuthBody(c); rejected {
+		return err
+	}
 	if len(c.Body()) > maxOAuthBodyBytes {
 		return oauthError(c, fiber.StatusRequestEntityTooLarge, "invalid_client_metadata", "registration document is too large")
 	}
@@ -384,6 +407,9 @@ func (s *Server) authorizeGET(c fiber.Ctx) error {
 }
 
 func (s *Server) authorizePOST(c fiber.Ctx) error {
+	if rejected, err := rejectCompressedOAuthBody(c); rejected {
+		return err
+	}
 	var req authorizationRequest
 	if err := c.Bind().Body(&req); err != nil {
 		return oauthError(c, fiber.StatusBadRequest, "invalid_request", "invalid authorization request")
@@ -426,6 +452,9 @@ func (s *Server) authorizePOST(c fiber.Ctx) error {
 
 func (s *Server) token(c fiber.Ctx) error {
 	s.setNoStore(c)
+	if rejected, err := rejectCompressedOAuthBody(c); rejected {
+		return err
+	}
 	var req tokenRequest
 	if err := c.Bind().Body(&req); err != nil {
 		return oauthError(c, fiber.StatusBadRequest, "invalid_request", "invalid token request")
@@ -748,6 +777,34 @@ func decodeBasicCredentials(encoded string) (string, string, bool) {
 		return "", "", false
 	}
 	return username, password, true
+}
+
+// rejectCompressedOAuthBody refuses every Content-Encoding other than identity.
+// Registration, authorize, and token bodies are small identity-encoded JSON or
+// form documents. Calling Body or Bind first would expand gzip, deflate, or
+// brotli up to the application-wide limit instead of maxOAuthBodyBytes.
+//
+// The bool is true when a response was written. oauthError's JSON write returns
+// nil, so callers must stop on that bool instead of only checking the error.
+func rejectCompressedOAuthBody(c fiber.Ctx) (bool, error) {
+	// Every header line counts, not only the first one c.Get returns.
+	for _, value := range c.Request().Header.PeekAll(fiber.HeaderContentEncoding) {
+		if compressedContentEncoding(string(value)) {
+			return true, oauthError(c, fiber.StatusUnsupportedMediaType, "invalid_request", "compressed request bodies are not supported")
+		}
+	}
+	return false, nil
+}
+
+func compressedContentEncoding(header string) bool {
+	for _, part := range strings.Split(header, ",") {
+		coding := strings.ToLower(strings.TrimSpace(part))
+		if coding == "" || coding == "identity" {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func oauthError(c fiber.Ctx, status int, code, description string) error {

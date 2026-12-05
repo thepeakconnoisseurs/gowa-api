@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"io"
 	"math"
 	"mime"
 	"net/http"
@@ -25,7 +26,6 @@ import (
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/whatsapp"
 	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/utils"
-	"github.com/aldinokemal/go-whatsapp-web-multidevice/ui/rest/helpers"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/validations"
 	"github.com/disintegration/imaging"
 	fiberUtils "github.com/gofiber/utils/v2"
@@ -42,6 +42,14 @@ var webpCanvasSizeRegex = regexp.MustCompile(`Canvas size:\s*(\d+)\s*x\s*(\d+)`)
 
 const hdImageMaxEdge = 2560
 
+// compressedImageMaxEdge is the width of the legacy compress=true send. The
+// derived height is capped at hdImageMaxEdge so a narrow source cannot grow a
+// fixed width into a multi-megapixel height.
+const compressedImageMaxEdge = 600
+
+// stickerMaxEdge is the longest side of a static sticker before WebP conversion.
+const stickerMaxEdge = 512
+
 type videoMetadata struct {
 	Width   uint32
 	Height  uint32
@@ -57,13 +65,42 @@ func prepareImageForSend(src image.Image, compress, hd bool) (image.Image, bool)
 		return resizeImageForHD(src), true
 	}
 	if compress {
-		return imaging.Resize(src, 600, 0, imaging.Lanczos), true
+		return utils.FitBox(src, compressedImageMaxEdge, hdImageMaxEdge), true
 	}
 	return src, false
 }
 
 func openImageForSend(imagePath string, hd bool) (image.Image, error) {
-	return imaging.Open(imagePath, imaging.AutoOrientation(hd))
+	return utils.DecodeImageFileWithinBudget(imagePath, imaging.AutoOrientation(hd))
+}
+
+// videoThumbnailFFmpegArgs extracts one frame already fitted inside the
+// 100x512 thumbnail box. force_original_aspect_ratio=decrease does not
+// enlarge a short edge to fill the box.
+func videoThumbnailFFmpegArgs(inputPath, outputPath string) []string {
+	return []string{
+		"-i", inputPath,
+		"-ss", "00:00:01.000",
+		"-vframes", "1",
+		"-vf", "scale=100:512:force_original_aspect_ratio=decrease",
+		outputPath,
+	}
+}
+
+// openVideoThumbnail decodes a frame only after its header fits the shared
+// pixel budget, then fits it inside the thumbnail box.
+func openVideoThumbnail(path string) (image.Image, error) {
+	img, err := utils.DecodeImageFileWithinBudget(path)
+	if err != nil {
+		return nil, err
+	}
+	return utils.FitThumbnail(img), nil
+}
+
+// openStickerImage decodes a sticker only after its header fits the shared
+// pixel budget.
+func openStickerImage(path string) (image.Image, error) {
+	return utils.DecodeImageFileWithinBudget(path)
 }
 
 func saveProcessedImage(src image.Image, directory, imageName string, hd bool) (string, error) {
@@ -188,6 +225,12 @@ func getVideoMetadata(videoPath string) videoMetadata {
 type serviceSend struct {
 	appService      app.IAppUsecase
 	chatStorageRepo domainChatStorage.IChatStorageRepository
+
+	// Forward re-upload seams; nil uses the real whatsmeow/CDN implementations.
+	extractMediaFn         extractMediaFunc
+	requestMediaReuploadFn requestMediaReuploadFunc
+	fetchReuploadedMediaFn fetchReuploadedMediaFunc
+	uploadMediaFn          func(ctx context.Context, client *whatsmeow.Client, mediaType whatsmeow.MediaType, media []byte, recipient types.JID) (whatsmeow.UploadResponse, error)
 }
 
 func NewSendService(appService app.IAppUsecase, chatStorageRepo domainChatStorage.IChatStorageRepository) domainSend.ISendUsecase {
@@ -197,18 +240,48 @@ func NewSendService(appService app.IAppUsecase, chatStorageRepo domainChatStorag
 	}
 }
 
+// sendRequestExtras returns the options a send carries in its context, merged
+// with any caller-supplied extra. whatsmeow accepts only one SendRequestExtra.
+// A caller may pin the WhatsApp message id (the Chatwoot bridge and the
+// scheduler derive it before dispatch); otherwise whatsmeow generates one.
+// Caller fields, such as interactive additional nodes, are kept. A caller id
+// wins over the context id.
+func sendRequestExtras(ctx context.Context, extra ...whatsmeow.SendRequestExtra) []whatsmeow.SendRequestExtra {
+	if len(extra) == 0 {
+		if messageID := whatsapp.SendMessageIDFromContext(ctx); messageID != "" {
+			return []whatsmeow.SendRequestExtra{{ID: messageID}}
+		}
+		return nil
+	}
+	merged := append([]whatsmeow.SendRequestExtra(nil), extra...)
+	if merged[0].ID == "" {
+		if messageID := whatsapp.SendMessageIDFromContext(ctx); messageID != "" {
+			merged[0].ID = messageID
+		}
+	}
+	return merged
+}
+
+// Snapshot the sender before network I/O. The slot can be re-paired while
+// SendMessage is running or before the background writer acquires SQLite.
+func sentMessageDevice(ctx context.Context, client *whatsmeow.Client) *whatsapp.DeviceInstance {
+	var slotID string
+	if slot, ok := whatsapp.DeviceFromContext(ctx); ok && slot != nil {
+		slotID = slot.ID()
+	}
+	return whatsapp.NewDeviceInstance(slotID, client, nil)
+}
+
 // wrapSendMessage sends the message and stores it asynchronously on success.
 // whatsmeow handles the trusted-contact (tctoken) lifecycle internally; a 463
 // "reach-out timelock" rejection is a WhatsApp server-side restriction that the
 // client cannot retry around, so it is surfaced as-is via normalizeSendError.
-func (service serviceSend) wrapSendMessage(ctx context.Context, client *whatsmeow.Client, recipient types.JID, msg *waE2E.Message, content string) (whatsmeow.SendResponse, error) {
-	ts, err := client.SendMessage(ctx, recipient, msg)
+func (service serviceSend) wrapSendMessage(ctx context.Context, client *whatsmeow.Client, recipient types.JID, msg *waE2E.Message, content string, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+	sender := sentMessageDevice(ctx, client)
+	ts, err := client.SendMessage(ctx, recipient, msg, sendRequestExtras(ctx, extra...)...)
 	if err != nil {
 		return whatsmeow.SendResponse{}, normalizeSendError(err)
 	}
-
-	// Store the sent message using chatstorage
-	senderJID := whatsapp.OwnSenderJID(client)
 
 	// Store message asynchronously with timeout.
 	// Preserve device context (for device_id scoping) but detach from request cancellation.
@@ -216,10 +289,10 @@ func (service serviceSend) wrapSendMessage(ctx context.Context, client *whatsmeo
 	// hold the SQLite writer for a while; busy_timeout is 30s) — with a short
 	// deadline the sent message is silently missing from the chat viewer.
 	go func() {
-		storeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		storeCtx, cancel := context.WithTimeout(whatsapp.ContextWithDevice(context.WithoutCancel(ctx), sender), 15*time.Second)
 		defer cancel()
 
-		if err := service.chatStorageRepo.StoreSentMessageWithContext(storeCtx, ts.ID, senderJID, recipient.String(), content, ts.Timestamp, msg); err != nil {
+		if err := service.chatStorageRepo.StoreSentMessageWithContext(storeCtx, ts.ID, sender.JID(), recipient.String(), content, ts.Timestamp, msg); err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
 				logrus.Warnf("Timeout storing sent message %s to %s", ts.ID, recipient.String())
 			} else {
@@ -257,7 +330,11 @@ func normalizeStoredSender(ctx context.Context, sender string) string {
 	return whatsapp.NormalizeJIDFromLID(ctx, parsed, whatsapp.ClientFromContext(ctx)).ToNonAD().String()
 }
 
-func (service serviceSend) mergeReplyContext(ctx context.Context, contextInfo *waE2E.ContextInfo, replyMessageID *string) *waE2E.ContextInfo {
+// mergeReplyContext quotes a stored message. When that message lives in a group
+// and the reply goes to another chat ("reply privately" in WhatsApp), the quote
+// also carries the group as RemoteJID, so the recipient's client labels it with
+// the group and tapping it opens the original message there.
+func (service serviceSend) mergeReplyContext(ctx context.Context, contextInfo *waE2E.ContextInfo, replyMessageID *string, recipient types.JID) *waE2E.ContextInfo {
 	if replyMessageID == nil || *replyMessageID == "" {
 		return contextInfo
 	}
@@ -274,6 +351,10 @@ func (service serviceSend) mergeReplyContext(ctx context.Context, contextInfo *w
 		return contextInfo
 	}
 
+	if !whatsapp.ReplyChatAllowed(ctx, recipient.String(), message.ChatJID) {
+		return contextInfo
+	}
+
 	if contextInfo == nil {
 		contextInfo = &waE2E.ContextInfo{}
 	}
@@ -282,7 +363,25 @@ func (service serviceSend) mergeReplyContext(ctx context.Context, contextInfo *w
 	contextInfo.QuotedMessage = &waE2E.Message{
 		Conversation: proto.String(message.Content),
 	}
+	if remote := privateReplyRemoteJID(message.ChatJID, recipient); remote != "" {
+		contextInfo.RemoteJID = proto.String(remote)
+	}
 	return contextInfo
+}
+
+// privateReplyRemoteJID returns the group JID of a quoted group message when
+// the reply is sent to a different chat. Replies inside the same chat, and
+// quotes from 1:1 chats (stored under either the phone or the LID JID), keep
+// RemoteJID empty.
+func privateReplyRemoteJID(quotedChatJID string, recipient types.JID) string {
+	quoted, err := types.ParseJID(quotedChatJID)
+	if err != nil || quoted.Server != types.GroupServer {
+		return ""
+	}
+	if quoted.ToNonAD() == recipient.ToNonAD() {
+		return ""
+	}
+	return quoted.ToNonAD().String()
 }
 
 // withAllowReshare marks a status post as reshareable. Without
@@ -340,17 +439,17 @@ func (service serviceSend) SendText(ctx context.Context, request domainSend.Mess
 	}
 
 	// Set disappearing message duration if provided
-	if request.BaseRequest.Duration != nil && *request.BaseRequest.Duration > 0 {
+	if request.BaseRequest.Duration != nil { // an explicit 0 turns expiry off
 		msg.ExtendedTextMessage.ContextInfo.Expiration = proto.Uint32(uint32(*request.BaseRequest.Duration))
 	} else {
-		msg.ExtendedTextMessage.ContextInfo.Expiration = proto.Uint32(service.getDefaultEphemeralExpiration(request.BaseRequest.Phone))
+		msg.ExtendedTextMessage.ContextInfo.Expiration = proto.Uint32(service.getDefaultEphemeralExpiration(ctx, chatKeys(request.BaseRequest.Phone, dataWaRecipient)...))
 	}
 
 	if mentionedJIDs := service.resolveMentions(ctx, request.Message, request.Mentions, dataWaRecipient); len(mentionedJIDs) > 0 {
 		msg.ExtendedTextMessage.ContextInfo.MentionedJID = mentionedJIDs
 	}
 
-	msg.ExtendedTextMessage.ContextInfo = service.mergeReplyContext(ctx, msg.ExtendedTextMessage.ContextInfo, request.ReplyMessageID)
+	msg.ExtendedTextMessage.ContextInfo = service.mergeReplyContext(ctx, msg.ExtendedTextMessage.ContextInfo, request.ReplyMessageID, dataWaRecipient)
 	msg.ExtendedTextMessage.ContextInfo = withAllowReshare(msg.ExtendedTextMessage.ContextInfo, request.AllowReshare)
 
 	ts, err := service.wrapSendMessage(ctx, client, dataWaRecipient, msg, request.Message)
@@ -358,6 +457,7 @@ func (service serviceSend) SendText(ctx context.Context, request domainSend.Mess
 		return response, err
 	}
 
+	response.RecipientJID = dataWaRecipient.String()
 	response.MessageID = ts.ID
 	response.Status = fmt.Sprintf("Message sent to %s (server timestamp: %s)", request.Phone, ts.Timestamp.String())
 	return response, nil
@@ -380,21 +480,20 @@ func (service serviceSend) SendImage(ctx context.Context, request domainSend.Ima
 	}
 
 	var (
-		imagePath      string
-		imageThumbnail string
-		imageName      string
-		deletedItems   []string
-		oriImagePath   string
+		imagePath    string
+		imageName    string
+		deletedItems []string
+		oriImagePath string
 	)
 
 	// Prefix every temp file with a UUID, as the video path already does.
 	// Without it two concurrent sends of the same filename share one path on
-	// disk and the async cleanup below deletes the other request's files.
+	// disk and the deferred cleanup below deletes the other request's files.
 	generateUUID := fiberUtils.UUIDv4()
 
 	if request.ImageURL != nil && *request.ImageURL != "" {
 		// Download image from URL
-		imageData, fileName, err := utils.DownloadImageFromURL(*request.ImageURL)
+		imageData, fileName, err := utils.DownloadImageFromURL(ctx, *request.ImageURL)
 		if err != nil {
 			return response, pkgError.InternalServerError(fmt.Sprintf("failed to download image from URL %v", err))
 		}
@@ -403,7 +502,7 @@ func (service serviceSend) SendImage(ctx context.Context, request domainSend.Ima
 		mimeType := http.DetectContentType(imageData)
 		if mimeType == "image/webp" {
 			// Convert WebP to PNG
-			webpImage, err := imaging.Decode(bytes.NewReader(imageData))
+			webpImage, _, err := utils.DecodeImageWithinBudget(bytes.NewReader(imageData))
 			if err != nil {
 				return response, pkgError.InternalServerError(fmt.Sprintf("failed to decode WebP image %v", err))
 			}
@@ -440,20 +539,19 @@ func (service serviceSend) SendImage(ctx context.Context, request domainSend.Ima
 		}
 	}
 	deletedItems = append(deletedItems, oriImagePath)
+	// Remove the temp files on every return, including the early errors below.
+	defer func() {
+		errDelete := utils.RemoveFile(0, deletedItems...)
+		if errDelete != nil {
+			fmt.Println("error when deleting picture: ", errDelete)
+		}
+	}()
 
-	/* Generate thumbnail with smalled image size */
+	// Original mode may send a large image without decoding a thumbnail.
 	srcImage, err := openImageForSend(oriImagePath, request.HD)
-	if err != nil {
+	if err != nil && (request.Compress || request.HD || !errors.Is(err, utils.ErrImageTooLarge)) {
 		return response, pkgError.InternalServerError(fmt.Sprintf("Failed to open image file '%s' for thumbnail generation: %v. Possible causes: file not found, unsupported format, or permission denied.", oriImagePath, err))
 	}
-
-	// Resize Thumbnail
-	resizedImage := imaging.Resize(srcImage, 100, 0, imaging.Lanczos)
-	imageThumbnail = fmt.Sprintf("%s/thumbnails-%s", config.PathSendItems, imageName)
-	if err = imaging.Save(resizedImage, imageThumbnail); err != nil {
-		return response, pkgError.InternalServerError(fmt.Sprintf("failed to save thumbnail %v", err))
-	}
-	deletedItems = append(deletedItems, imageThumbnail)
 
 	preparedImage, processed := prepareImageForSend(srcImage, request.Compress, request.HD)
 	if processed {
@@ -468,39 +566,27 @@ func (service serviceSend) SendImage(ctx context.Context, request domainSend.Ima
 	}
 
 	// Send to WA server
-	dataWaCaption := request.Caption
 	dataWaImage, err := os.ReadFile(imagePath)
 	if err != nil {
 		return response, err
 	}
-	imageConfig, _, err := image.DecodeConfig(bytes.NewReader(dataWaImage))
+	imageMsg, err := imageMessageForUpload(dataWaImage, srcImage)
 	if err != nil {
-		return response, pkgError.InternalServerError(fmt.Sprintf("failed to read sent image dimensions %v", err))
+		return response, pkgError.InternalServerError(err.Error())
 	}
 	uploadedImage, err := service.uploadMedia(ctx, client, whatsmeow.MediaImage, dataWaImage, dataWaRecipient)
 	if err != nil {
 		fmt.Printf("failed to upload file: %v", err)
 		return response, err
 	}
-	dataWaThumbnail, err := os.ReadFile(imageThumbnail)
-	if err != nil {
-		return response, pkgError.InternalServerError(fmt.Sprintf("failed to read thumbnail %v", err))
-	}
-
-	msg := &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
-		JPEGThumbnail: dataWaThumbnail,
-		Caption:       proto.String(dataWaCaption),
-		URL:           proto.String(uploadedImage.URL),
-		DirectPath:    proto.String(uploadedImage.DirectPath),
-		MediaKey:      uploadedImage.MediaKey,
-		Mimetype:      proto.String(http.DetectContentType(dataWaImage)),
-		FileEncSHA256: uploadedImage.FileEncSHA256,
-		FileSHA256:    uploadedImage.FileSHA256,
-		FileLength:    proto.Uint64(uint64(len(dataWaImage))),
-		Width:         proto.Uint32(uint32(imageConfig.Width)),
-		Height:        proto.Uint32(uint32(imageConfig.Height)),
-		ViewOnce:      proto.Bool(request.ViewOnce),
-	}}
+	imageMsg.Caption = proto.String(request.Caption)
+	imageMsg.ViewOnce = proto.Bool(request.ViewOnce)
+	imageMsg.URL = proto.String(uploadedImage.URL)
+	imageMsg.DirectPath = proto.String(uploadedImage.DirectPath)
+	imageMsg.MediaKey = uploadedImage.MediaKey
+	imageMsg.FileEncSHA256 = uploadedImage.FileEncSHA256
+	imageMsg.FileSHA256 = uploadedImage.FileSHA256
+	msg := &waE2E.Message{ImageMessage: imageMsg}
 
 	if request.BaseRequest.IsForwarded {
 		msg.ImageMessage.ContextInfo = &waE2E.ContextInfo{
@@ -522,27 +608,50 @@ func (service serviceSend) SendImage(ctx context.Context, request domainSend.Ima
 		}
 		msg.ImageMessage.ContextInfo.MentionedJID = mentionedJIDs
 	}
-	msg.ImageMessage.ContextInfo = service.mergeReplyContext(ctx, msg.ImageMessage.ContextInfo, request.ReplyMessageID)
+	msg.ImageMessage.ContextInfo = service.mergeReplyContext(ctx, msg.ImageMessage.ContextInfo, request.ReplyMessageID, dataWaRecipient)
 	msg.ImageMessage.ContextInfo = withAllowReshare(msg.ImageMessage.ContextInfo, request.AllowReshare)
 
 	caption := "🖼️ Image"
 	if request.Caption != "" {
 		caption = request.Caption
 	}
-	ts, err := service.wrapSendMessage(ctx, client, dataWaRecipient, msg, caption)
-	go func() {
-		errDelete := utils.RemoveFile(0, deletedItems...)
-		if errDelete != nil {
-			fmt.Println("error when deleting picture: ", errDelete)
-		}
-	}()
+	ts, err := service.wrapSendMessage(ctx, client, dataWaRecipient, msg, caption, whatsmeow.SendRequestExtra{MediaHandle: uploadedImage.Handle})
 	if err != nil {
 		return response, err
 	}
 
+	response.RecipientJID = dataWaRecipient.String()
 	response.MessageID = ts.ID
 	response.Status = fmt.Sprintf("Message sent to %s (server timestamp: %s)", request.BaseRequest.Phone, ts.Timestamp.String())
 	return response, nil
+}
+
+func imageMessageForUpload(data []byte, thumbnailSource image.Image) (*waE2E.ImageMessage, error) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read sent image dimensions: %w", err)
+	}
+	msg := &waE2E.ImageMessage{
+		Mimetype:   proto.String(http.DetectContentType(data)),
+		FileLength: proto.Uint64(uint64(len(data))),
+		Width:      proto.Uint32(uint32(cfg.Width)),
+		Height:     proto.Uint32(uint32(cfg.Height)),
+	}
+	if thumbnailSource != nil {
+		msg.JPEGThumbnail, err = encodeJPEGThumbnail(thumbnailSource)
+		if err != nil {
+			return nil, fmt.Errorf("failed to encode image thumbnail: %w", err)
+		}
+	}
+	return msg, nil
+}
+
+func encodeJPEGThumbnail(src image.Image) ([]byte, error) {
+	var encoded bytes.Buffer
+	if err := imaging.Encode(&encoded, utils.FitThumbnail(src), imaging.JPEG); err != nil {
+		return nil, err
+	}
+	return encoded.Bytes(), nil
 }
 
 func (service serviceSend) SendFile(ctx context.Context, request domainSend.FileRequest) (response domainSend.GenericResponse, err error) {
@@ -567,19 +676,17 @@ func (service serviceSend) SendFile(ctx context.Context, request domainSend.File
 	)
 
 	if request.FileURL != nil && *request.FileURL != "" {
-		fileBytes, fileName, err = utils.DownloadFileFromURL(*request.FileURL)
+		fileBytes, fileName, err = utils.DownloadFileFromURL(ctx, *request.FileURL)
 		if err != nil {
 			return response, pkgError.InternalServerError(fmt.Sprintf("failed to download file from URL: %v", err))
 		}
 	} else if request.File != nil {
-		fileBytes = helpers.MultipartFormFileHeaderToBytes(request.File)
+		fileBytes, err = utils.ReadMultipartFile(request.File)
+		if err != nil {
+			return response, pkgError.InternalServerError(fmt.Sprintf("failed to read uploaded document: %v", err))
+		}
 		fileName = request.File.Filename
 	}
-
-	fileMimeType := resolveDocumentMIME(fileName, fileBytes)
-
-	// Generate thumbnail for document preview (best-effort, non-fatal on failure)
-	thumbnailBytes := generateDocumentThumbnail(fileBytes, fileName, fileMimeType)
 
 	// Send to WA server
 	uploadedFile, err := service.uploadMedia(ctx, client, whatsmeow.MediaDocument, fileBytes, dataWaRecipient)
@@ -588,19 +695,7 @@ func (service serviceSend) SendFile(ctx context.Context, request domainSend.File
 		return response, err
 	}
 
-	msg := &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{
-		URL:           proto.String(uploadedFile.URL),
-		Mimetype:      proto.String(fileMimeType),
-		Title:         proto.String(fileName),
-		FileSHA256:    uploadedFile.FileSHA256,
-		FileLength:    proto.Uint64(uploadedFile.FileLength),
-		MediaKey:      uploadedFile.MediaKey,
-		FileName:      proto.String(fileName),
-		FileEncSHA256: uploadedFile.FileEncSHA256,
-		DirectPath:    proto.String(uploadedFile.DirectPath),
-		Caption:       proto.String(request.Caption),
-		JPEGThumbnail: thumbnailBytes,
-	}}
+	msg := &waE2E.Message{DocumentMessage: buildDocumentMessage(request, fileName, fileBytes, uploadedFile)}
 
 	if request.BaseRequest.IsForwarded {
 		msg.DocumentMessage.ContextInfo = &waE2E.ContextInfo{
@@ -621,7 +716,7 @@ func (service serviceSend) SendFile(ctx context.Context, request domainSend.File
 		}
 		msg.DocumentMessage.ContextInfo.MentionedJID = mentionedJIDs
 	}
-	msg.DocumentMessage.ContextInfo = service.mergeReplyContext(ctx, msg.DocumentMessage.ContextInfo, request.ReplyMessageID)
+	msg.DocumentMessage.ContextInfo = service.mergeReplyContext(ctx, msg.DocumentMessage.ContextInfo, request.ReplyMessageID, dataWaRecipient)
 
 	caption := "📄 Document"
 	if fileName != "" {
@@ -630,28 +725,46 @@ func (service serviceSend) SendFile(ctx context.Context, request domainSend.File
 	if request.Caption != "" {
 		caption = request.Caption
 	}
-	ts, err := service.wrapSendMessage(ctx, client, dataWaRecipient, msg, caption)
+	ts, err := service.wrapSendMessage(ctx, client, dataWaRecipient, msg, caption, whatsmeow.SendRequestExtra{MediaHandle: uploadedFile.Handle})
 	if err != nil {
 		return response, err
 	}
 
+	response.RecipientJID = dataWaRecipient.String()
 	response.MessageID = ts.ID
 	response.Status = fmt.Sprintf("Document sent to %s (server timestamp: %s)", request.BaseRequest.Phone, ts.Timestamp.String())
 	return response, nil
 }
 
+func buildDocumentMessage(request domainSend.FileRequest, fileName string, fileBytes []byte, uploadedFile whatsmeow.UploadResponse) *waE2E.DocumentMessage {
+	fileMimeType := request.MIMEType
+	if fileMimeType == "" || (request.FileURL != nil && *request.FileURL != "") {
+		fileMimeType = resolveDocumentMIME(fileName, fileBytes)
+	}
+	return &waE2E.DocumentMessage{
+		URL:           proto.String(uploadedFile.URL),
+		Mimetype:      proto.String(fileMimeType),
+		Title:         proto.String(fileName),
+		FileSHA256:    uploadedFile.FileSHA256,
+		FileLength:    proto.Uint64(uploadedFile.FileLength),
+		MediaKey:      uploadedFile.MediaKey,
+		FileName:      proto.String(fileName),
+		FileEncSHA256: uploadedFile.FileEncSHA256,
+		DirectPath:    proto.String(uploadedFile.DirectPath),
+		Caption:       proto.String(request.Caption),
+		JPEGThumbnail: generateDocumentThumbnail(fileBytes, fileMimeType),
+	}
+}
+
 // generateDocumentThumbnail creates a JPEG thumbnail for document preview in WhatsApp.
 // Supports PDF (via ImageMagick convert or pdftoppm) and image files sent as documents.
 // Returns nil if thumbnail generation fails (non-fatal).
-func generateDocumentThumbnail(fileBytes []byte, fileName string, mimeType string) []byte {
-	generateUUID := fiberUtils.UUIDv4()
-	ext := strings.ToLower(filepath.Ext(fileName))
-
+func generateDocumentThumbnail(fileBytes []byte, mimeType string) []byte {
 	switch {
-	case mimeType == "application/pdf" || ext == ".pdf":
-		return generatePDFThumbnail(fileBytes, generateUUID)
+	case mimeType == "application/pdf":
+		return generatePDFThumbnail(fileBytes, fiberUtils.UUIDv4())
 	case strings.HasPrefix(mimeType, "image/"):
-		return generateImageDocThumbnail(fileBytes, fileName, generateUUID)
+		return generateImageDocThumbnail(fileBytes)
 	default:
 		return nil
 	}
@@ -662,10 +775,9 @@ func generateDocumentThumbnail(fileBytes []byte, fileName string, mimeType strin
 func generatePDFThumbnail(pdfBytes []byte, uuid string) []byte {
 	tempPDF := fmt.Sprintf("%s/thumb_%s.pdf", config.PathSendItems, uuid)
 	tempPNG := fmt.Sprintf("%s/thumb_%s.png", config.PathSendItems, uuid)
-	thumbPath := fmt.Sprintf("%s/thumb_%s_thumb.jpg", config.PathSendItems, uuid)
 
 	defer func() {
-		_ = utils.RemoveFile(0, tempPDF, tempPNG, thumbPath)
+		_ = utils.RemoveFile(0, tempPDF, tempPNG)
 		// pdftoppm outputs with suffix, clean that too
 		pdftoppmOut := fmt.Sprintf("%s/thumb_%s-1.png", config.PathSendItems, uuid)
 		_ = utils.RemoveFile(0, pdftoppmOut)
@@ -675,13 +787,19 @@ func generatePDFThumbnail(pdfBytes []byte, uuid string) []byte {
 		return nil
 	}
 
-	// Try pdftoppm first (poppler-utils) — widely available, no Ghostscript needed
+	pxW, pxH, ok := pdfApprovedRasterPixels(tempPDF)
+	if !ok {
+		logrus.Warnf("skipping PDF thumbnail: page exceeds render budget or size is unknown")
+		return nil
+	}
+
+	// pdftoppm is pinned to the approved pixel size. A missing or failed
+	// pdfinfo measurement never reaches this command.
 	pngGenerated := false
 	pdftoppmOut := fmt.Sprintf("%s/thumb_%s", config.PathSendItems, uuid)
 	cmdCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(cmdCtx, "pdftoppm", "-png", "-f", "1", "-l", "1", "-r", "150", "-singlefile", tempPDF, pdftoppmOut)
-	if err := cmd.Run(); err == nil {
+	if err := runExternal(cmdCtx, "pdftoppm", pdfPopplerArgs(tempPDF, pdftoppmOut, pxW, pxH)...); err == nil {
 		// pdftoppm with -singlefile outputs to {prefix}.png
 		actualOut := pdftoppmOut + ".png"
 		if _, statErr := os.Stat(actualOut); statErr == nil {
@@ -690,60 +808,33 @@ func generatePDFThumbnail(pdfBytes []byte, uuid string) []byte {
 		}
 	}
 
-	// Fallback to ImageMagick convert
+	// Fallback to ImageMagick convert. Density and a shrink-only geometry keep
+	// the fallback from expanding a narrow page into a tall raster.
 	if !pngGenerated {
-		cmd = exec.CommandContext(cmdCtx, "convert", tempPDF+"[0]", "-resize", "300x", "-quality", "85", tempPNG)
-		if err := cmd.Run(); err != nil {
+		if err := runExternal(cmdCtx, "convert", "-density", "72", "-limit", "width", "8192", "-limit", "height", "8192", tempPDF+"[0]", "-resize", "100x512>", "-quality", "85", tempPNG); err != nil {
 			return nil
 		}
 	}
 
-	// Resize to thumbnail
-	srcImage, err := imaging.Open(tempPNG)
+	// Resize to thumbnail. Reject a render that exceeds the shared pixel budget
+	// instead of allocating it.
+	srcImage, err := utils.DecodeImageFileWithinBudget(tempPNG)
 	if err != nil {
 		return nil
 	}
-	resized := imaging.Resize(srcImage, 100, 0, imaging.Lanczos)
-	if err = imaging.Save(resized, thumbPath); err != nil {
-		return nil
-	}
-
-	thumbBytes, err := os.ReadFile(thumbPath)
-	if err != nil {
-		return nil
-	}
-	return thumbBytes
+	thumb, _ := encodeJPEGThumbnail(srcImage)
+	return thumb
 }
 
 // generateImageDocThumbnail creates a thumbnail for image files sent as documents.
-func generateImageDocThumbnail(imageBytes []byte, fileName string, uuid string) []byte {
-	safeFileName := filepath.Base(fileName)
-	tempPath := fmt.Sprintf("%s/docimg_%s_%s", config.PathSendItems, uuid, safeFileName)
-	thumbPath := fmt.Sprintf("%s/docimg_%s_thumb.jpg", config.PathSendItems, uuid)
-
-	defer func() {
-		_ = utils.RemoveFile(0, tempPath, thumbPath)
-	}()
-
-	if err := os.WriteFile(tempPath, imageBytes, 0644); err != nil {
-		return nil
-	}
-
-	srcImage, err := imaging.Open(tempPath)
+func generateImageDocThumbnail(imageBytes []byte) []byte {
+	srcImage, _, err := utils.DecodeImageWithinBudget(bytes.NewReader(imageBytes))
 	if err != nil {
 		return nil
 	}
 
-	resized := imaging.Resize(srcImage, 100, 0, imaging.Lanczos)
-	if err = imaging.Save(resized, thumbPath); err != nil {
-		return nil
-	}
-
-	thumbBytes, err := os.ReadFile(thumbPath)
-	if err != nil {
-		return nil
-	}
-	return thumbBytes
+	thumb, _ := encodeJPEGThumbnail(srcImage)
+	return thumb
 }
 
 func resolveDocumentMIME(filename string, fileBytes []byte) string {
@@ -830,23 +921,39 @@ func getAudioDuration(audioPath string) uint32 {
 
 // generateWaveform generates a waveform visualization for voice notes using ffmpeg.
 // Returns a []byte with 64 amplitude samples (0-100) for WhatsApp UI visualization.
-func generateWaveform(audioPath string) []byte {
-	// Extract audio samples as signed 8-bit PCM
-	// -ac 1: mono, -ar 8000: 8kHz sample rate, -f s8: signed 8-bit output
-	output, err := runFFMpeg(
-		"-i", audioPath,
-		"-ac", "1",
-		"-ar", "8000",
-		"-f", "s8",
-		"-acodec", "pcm_s8",
-		"pipe:1",
-	)
+func generateWaveform(audioPath string, durationSeconds uint32) []byte {
+	// Extract signed 8-bit PCM sized to span the whole note. The reader keeps
+	// at most waveformMaxPCMBytes so a highly compressed recording cannot
+	// expand into an unbounded buffer.
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		logrus.Warnf("Failed to generate waveform: %v", err)
+		return generateDefaultWaveform()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ffmpeg", waveformFFmpegArgs(audioPath, durationSeconds)...)
+	cmd.Stderr = io.Discard
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		logrus.Warnf("Failed to generate waveform: %v", err)
 		return generateDefaultWaveform()
 	}
+	if err := cmd.Start(); err != nil {
+		logrus.Warnf("Failed to generate waveform: %v", err)
+		return generateDefaultWaveform()
+	}
+	samples, readErr := readWaveformPCM(stdout, waveformMaxPCMBytes)
+	_ = stdout.Close()
+	if cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+	waitErr := cmd.Wait()
+	if len(samples) == 0 {
+		logrus.Warnf("Failed to generate waveform: read=%v wait=%v", readErr, waitErr)
+		return generateDefaultWaveform()
+	}
 
-	return downsampleToWaveform(output, 64)
+	return downsampleToWaveform(samples, 64)
 }
 
 // downsampleToWaveform converts raw PCM samples to a fixed number of amplitude peaks.
@@ -914,6 +1021,103 @@ func generateDefaultWaveform() []byte {
 	return waveform
 }
 
+type preparedVideo struct {
+	data      []byte
+	thumbnail []byte
+	metadata  videoMetadata
+}
+
+// prepareVideoForSend owns the source, extracted frames and transcode output
+// until their bytes have been read, including partial files from failed commands.
+func prepareVideoForSend(ctx context.Context, request domainSend.VideoRequest) (*preparedVideo, error) {
+	directory, err := os.MkdirTemp("", "gowa-video-*")
+	if err != nil {
+		return nil, fmt.Errorf("create video working directory: %w", err)
+	}
+	defer func() {
+		if err := os.RemoveAll(directory); err != nil {
+			logrus.Warnf("Failed to clean up video working directory %s: %v", directory, err)
+		}
+	}()
+	var oriVideoPath string
+	// Determine source of video (URL or uploaded file)
+	if request.VideoURL != nil && *request.VideoURL != "" {
+		// Download video bytes
+		videoBytes, fileName, errDownload := utils.DownloadVideoFromURL(ctx, *request.VideoURL)
+		if errDownload != nil {
+			return nil, pkgError.InternalServerError(fmt.Sprintf("failed to download video from URL %v", errDownload))
+		}
+		oriVideoPath = filepath.Join(directory, "source"+filepath.Ext(fileName))
+		if errWrite := os.WriteFile(oriVideoPath, videoBytes, 0600); errWrite != nil {
+			return nil, pkgError.InternalServerError(fmt.Sprintf("failed to store downloaded video in server %v", errWrite))
+		}
+	} else if request.Video != nil {
+		// Save uploaded video to server
+		oriVideoPath = filepath.Join(directory, "source"+filepath.Ext(request.Video.Filename))
+		err = fasthttp.SaveMultipartFile(request.Video, oriVideoPath)
+		if err != nil {
+			return nil, pkgError.InternalServerError(fmt.Sprintf("failed to store video in server %v", err))
+		}
+	} else {
+		// This should not happen due to validation, but guard anyway
+		return nil, pkgError.ValidationError("either Video or VideoURL must be provided")
+	}
+
+	// Check if ffmpeg is installed
+	_, err = exec.LookPath("ffmpeg")
+	if err != nil {
+		return nil, pkgError.InternalServerError("ffmpeg not installed")
+	}
+
+	// Generate thumbnail using ffmpeg. The scale filter fits the frame inside
+	// the thumbnail box without stretching a tiny edge into a tall raster.
+	thumbnailVideoPath := filepath.Join(directory, "frame.png")
+	cmdThumbnail := exec.Command("ffmpeg", videoThumbnailFFmpegArgs(oriVideoPath, thumbnailVideoPath)...)
+	err = cmdThumbnail.Run()
+	if err != nil {
+		return nil, pkgError.InternalServerError(fmt.Sprintf("failed to create thumbnail %v", err))
+	}
+
+	// Reject an extracted frame that still exceeds the shared pixel budget
+	// before imaging fully decodes it, then keep the preview inside 100x512.
+	srcImage, err := openVideoThumbnail(thumbnailVideoPath)
+	if err != nil {
+		return nil, pkgError.InternalServerError(fmt.Sprintf("Failed to open generated video thumbnail image '%s': %v. Possible causes: file not found, unsupported format, or permission denied.", thumbnailVideoPath, err))
+	}
+	var thumbnail bytes.Buffer
+	if err = imaging.Encode(&thumbnail, srcImage, imaging.PNG); err != nil {
+		return nil, pkgError.InternalServerError(fmt.Sprintf("failed to encode thumbnail %v", err))
+	}
+
+	transcodedVideoPath := filepath.Join(directory, "transcoded.mp4")
+	videoPath := oriVideoPath
+	transcodeArgs, shouldTranscode := buildVideoTranscodeArgs(oriVideoPath, transcodedVideoPath, request.Compress, request.HD)
+	if shouldTranscode {
+		cmdTranscode := exec.Command("ffmpeg", transcodeArgs...)
+		output, err := cmdTranscode.CombinedOutput()
+		if err != nil {
+			if request.HD {
+				logrus.Errorf("ffmpeg HD conversion failed: %v, output: %s", err, string(output))
+				return nil, pkgError.InternalServerError(fmt.Sprintf("failed to convert video to HD: %v", err))
+			}
+			logrus.Errorf("ffmpeg compression failed: %v, output: %s", err, string(output))
+			return nil, pkgError.InternalServerError(fmt.Sprintf("failed to compress video: %v", err))
+		}
+		videoPath = transcodedVideoPath
+	}
+
+	root, err := os.OpenRoot(directory)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	video, err := root.ReadFile(filepath.Base(videoPath))
+	if err != nil {
+		return nil, err
+	}
+	return &preparedVideo{data: video, thumbnail: thumbnail.Bytes(), metadata: getVideoMetadata(videoPath)}, nil
+}
+
 func (service serviceSend) SendVideo(ctx context.Context, request domainSend.VideoRequest) (response domainSend.GenericResponse, err error) {
 	err = validations.ValidateSendVideo(ctx, request)
 	if err != nil {
@@ -930,115 +1134,18 @@ func (service serviceSend) SendVideo(ctx context.Context, request domainSend.Vid
 		return response, err
 	}
 
-	var (
-		videoPath      string
-		videoThumbnail string
-		deletedItems   []string
-	)
-
-	// Ensure temporary files are always removed, even on early returns
-	defer func() {
-		if len(deletedItems) > 0 {
-			// Run cleanup in background with slight delay to avoid race with open handles
-			go utils.RemoveFile(1, deletedItems...)
-		}
-	}()
-
-	generateUUID := fiberUtils.UUIDv4()
-
-	var oriVideoPath string
-
-	// Determine source of video (URL or uploaded file)
-	if request.VideoURL != nil && *request.VideoURL != "" {
-		// Download video bytes
-		videoBytes, fileName, errDownload := utils.DownloadVideoFromURL(*request.VideoURL)
-		if errDownload != nil {
-			return response, pkgError.InternalServerError(fmt.Sprintf("failed to download video from URL %v", errDownload))
-		}
-		// Build file path to save the downloaded video temporarily
-		oriVideoPath = fmt.Sprintf("%s/%s", config.PathSendItems, generateUUID+fileName)
-		if errWrite := os.WriteFile(oriVideoPath, videoBytes, 0644); errWrite != nil {
-			return response, pkgError.InternalServerError(fmt.Sprintf("failed to store downloaded video in server %v", errWrite))
-		}
-	} else if request.Video != nil {
-		// Save uploaded video to server
-		oriVideoPath = fmt.Sprintf("%s/%s", config.PathSendItems, generateUUID+request.Video.Filename)
-		err = fasthttp.SaveMultipartFile(request.Video, oriVideoPath)
-		if err != nil {
-			return response, pkgError.InternalServerError(fmt.Sprintf("failed to store video in server %v", err))
-		}
-	} else {
-		// This should not happen due to validation, but guard anyway
-		return response, pkgError.ValidationError("either Video or VideoURL must be provided")
-	}
-
-	// Check if ffmpeg is installed
-	_, err = exec.LookPath("ffmpeg")
-	if err != nil {
-		return response, pkgError.InternalServerError("ffmpeg not installed")
-	}
-
-	// Generate thumbnail using ffmpeg
-	thumbnailVideoPath := fmt.Sprintf("%s/%s", config.PathSendItems, generateUUID+".png")
-	cmdThumbnail := exec.Command("ffmpeg", "-i", oriVideoPath, "-ss", "00:00:01.000", "-vframes", "1", thumbnailVideoPath)
-	err = cmdThumbnail.Run()
-	if err != nil {
-		return response, pkgError.InternalServerError(fmt.Sprintf("failed to create thumbnail %v", err))
-	}
-
-	// Resize Thumbnail
-	srcImage, err := imaging.Open(thumbnailVideoPath)
-	if err != nil {
-		return response, pkgError.InternalServerError(fmt.Sprintf("Failed to open generated video thumbnail image '%s': %v. Possible causes: file not found, unsupported format, or permission denied.", thumbnailVideoPath, err))
-	}
-	resizedImage := imaging.Resize(srcImage, 100, 0, imaging.Lanczos)
-	thumbnailResizeVideoPath := fmt.Sprintf("%s/thumbnails-%s", config.PathSendItems, generateUUID+".png")
-	if err = imaging.Save(resizedImage, thumbnailResizeVideoPath); err != nil {
-		return response, pkgError.InternalServerError(fmt.Sprintf("failed to save thumbnail %v", err))
-	}
-
-	deletedItems = append(deletedItems, thumbnailVideoPath)
-	deletedItems = append(deletedItems, thumbnailResizeVideoPath)
-	videoThumbnail = thumbnailResizeVideoPath
-
-	transcodedVideoPath := fmt.Sprintf("%s/%s.mp4", config.PathSendItems, generateUUID)
-	transcodeArgs, shouldTranscode := buildVideoTranscodeArgs(oriVideoPath, transcodedVideoPath, request.Compress, request.HD)
-	if shouldTranscode {
-		cmdTranscode := exec.Command("ffmpeg", transcodeArgs...)
-		output, err := cmdTranscode.CombinedOutput()
-		if err != nil {
-			if request.HD {
-				logrus.Errorf("ffmpeg HD conversion failed: %v, output: %s", err, string(output))
-				return response, pkgError.InternalServerError(fmt.Sprintf("failed to convert video to HD: %v", err))
-			}
-			logrus.Errorf("ffmpeg compression failed: %v, output: %s", err, string(output))
-			return response, pkgError.InternalServerError(fmt.Sprintf("failed to compress video: %v", err))
-		}
-		videoPath = transcodedVideoPath
-		deletedItems = append(deletedItems, transcodedVideoPath)
-	} else {
-		videoPath = oriVideoPath
-	}
-	deletedItems = append(deletedItems, oriVideoPath)
-
-	//Send to WA server
-	dataWaVideo, err := os.ReadFile(videoPath)
+	video, err := prepareVideoForSend(ctx, request)
 	if err != nil {
 		return response, err
 	}
-	metadata := getVideoMetadata(videoPath)
-	uploaded, err := service.uploadMedia(ctx, client, whatsmeow.MediaVideo, dataWaVideo, dataWaRecipient)
+	uploaded, err := service.uploadMedia(ctx, client, whatsmeow.MediaVideo, video.data, dataWaRecipient)
 	if err != nil {
 		return response, pkgError.InternalServerError(fmt.Sprintf("Failed to upload file: %v", err))
-	}
-	dataWaThumbnail, err := os.ReadFile(videoThumbnail)
-	if err != nil {
-		return response, err
 	}
 
 	msg := &waE2E.Message{VideoMessage: &waE2E.VideoMessage{
 		URL:                 proto.String(uploaded.URL),
-		Mimetype:            proto.String(http.DetectContentType(dataWaVideo)),
+		Mimetype:            proto.String(http.DetectContentType(video.data)),
 		Caption:             proto.String(request.Caption),
 		FileLength:          proto.Uint64(uploaded.FileLength),
 		FileSHA256:          uploaded.FileSHA256,
@@ -1047,19 +1154,19 @@ func (service serviceSend) SendVideo(ctx context.Context, request domainSend.Vid
 		DirectPath:          proto.String(uploaded.DirectPath),
 		ViewOnce:            proto.Bool(request.ViewOnce),
 		GifPlayback:         proto.Bool(request.GifPlayback),
-		JPEGThumbnail:       dataWaThumbnail,
-		ThumbnailEncSHA256:  dataWaThumbnail,
-		ThumbnailSHA256:     dataWaThumbnail,
+		JPEGThumbnail:       video.thumbnail,
+		ThumbnailEncSHA256:  video.thumbnail,
+		ThumbnailSHA256:     video.thumbnail,
 		ThumbnailDirectPath: proto.String(uploaded.DirectPath),
 	}}
-	if metadata.Width > 0 {
-		msg.VideoMessage.Width = proto.Uint32(metadata.Width)
+	if video.metadata.Width > 0 {
+		msg.VideoMessage.Width = proto.Uint32(video.metadata.Width)
 	}
-	if metadata.Height > 0 {
-		msg.VideoMessage.Height = proto.Uint32(metadata.Height)
+	if video.metadata.Height > 0 {
+		msg.VideoMessage.Height = proto.Uint32(video.metadata.Height)
 	}
-	if metadata.Seconds > 0 {
-		msg.VideoMessage.Seconds = proto.Uint32(metadata.Seconds)
+	if video.metadata.Seconds > 0 {
+		msg.VideoMessage.Seconds = proto.Uint32(video.metadata.Seconds)
 	}
 
 	if request.BaseRequest.IsForwarded {
@@ -1081,18 +1188,19 @@ func (service serviceSend) SendVideo(ctx context.Context, request domainSend.Vid
 		}
 		msg.VideoMessage.ContextInfo.MentionedJID = mentionedJIDs
 	}
-	msg.VideoMessage.ContextInfo = service.mergeReplyContext(ctx, msg.VideoMessage.ContextInfo, request.ReplyMessageID)
+	msg.VideoMessage.ContextInfo = service.mergeReplyContext(ctx, msg.VideoMessage.ContextInfo, request.ReplyMessageID, dataWaRecipient)
 	msg.VideoMessage.ContextInfo = withAllowReshare(msg.VideoMessage.ContextInfo, request.AllowReshare)
 
 	caption := "🎥 Video"
 	if request.Caption != "" {
 		caption = "🎥 " + request.Caption
 	}
-	ts, err := service.wrapSendMessage(ctx, client, dataWaRecipient, msg, caption)
+	ts, err := service.wrapSendMessage(ctx, client, dataWaRecipient, msg, caption, whatsmeow.SendRequestExtra{MediaHandle: uploaded.Handle})
 	if err != nil {
 		return response, err
 	}
 
+	response.RecipientJID = dataWaRecipient.String()
 	response.MessageID = ts.ID
 	response.Status = fmt.Sprintf("Video sent to %s (server timestamp: %s)", request.BaseRequest.Phone, ts.Timestamp.String())
 	return response, nil
@@ -1219,6 +1327,8 @@ func buildLinkPreviewMessage(ctx context.Context, client *whatsmeow.Client, reci
 		MatchedText:   proto.String(link),
 		Description:   proto.String(metadata.Description),
 		JPEGThumbnail: metadata.JPEGThumb,
+		// Set the preview type explicitly for mobile thumbnail taps.
+		PreviewType: waE2E.ExtendedTextMessage_NONE.Enum(),
 	}}
 
 	// If we have a thumbnail image, upload it to WhatsApp's servers
@@ -1344,7 +1454,7 @@ func (service serviceSend) SendAudio(ctx context.Context, request domainSend.Aud
 
 	// Handle audio from URL or file
 	if request.AudioURL != nil && *request.AudioURL != "" {
-		audioBytes, audioFilename, err = utils.DownloadAudioFromURL(*request.AudioURL)
+		audioBytes, audioFilename, err = utils.DownloadAudioFromURL(ctx, *request.AudioURL)
 		if err != nil {
 			return response, pkgError.InternalServerError(fmt.Sprintf("failed to download audio from URL %v", err))
 		}
@@ -1357,8 +1467,15 @@ func (service serviceSend) SendAudio(ctx context.Context, request domainSend.Aud
 			audioDuration = getAudioDuration(tempAudioPath)
 		}
 	} else if request.Audio != nil {
-		audioBytes = helpers.MultipartFormFileHeaderToBytes(request.Audio)
-		audioMimeType = resolveAudioMIME(request.Audio.Filename, audioBytes)
+		audioBytes, err = utils.ReadMultipartFile(request.Audio)
+		if err != nil {
+			return response, pkgError.InternalServerError(fmt.Sprintf("failed to read uploaded audio: %v", err))
+		}
+		audioMimeType = request.MIMEType
+		// Voice notes must determine whether conversion to Ogg Opus is needed.
+		if audioMimeType == "" || request.PTT {
+			audioMimeType = resolveAudioMIME(request.Audio.Filename, audioBytes)
+		}
 
 		// Save to temp file to get duration
 		tempAudioPath = fmt.Sprintf("%s/temp_audio_%s", config.PathSendItems, fiberUtils.UUIDv4()+filepath.Ext(request.Audio.Filename))
@@ -1382,7 +1499,7 @@ func (service serviceSend) SendAudio(ctx context.Context, request domainSend.Aud
 	// Generate waveform for PTT voice notes
 	var waveformData []byte
 	if request.PTT && tempAudioPath != "" {
-		waveformData = generateWaveform(tempAudioPath)
+		waveformData = generateWaveform(tempAudioPath, audioDuration)
 	}
 
 	// If PTT is requested, convert audio to OGG Opus format for WhatsApp voice note compatibility
@@ -1500,18 +1617,29 @@ func (service serviceSend) SendAudio(ctx context.Context, request domainSend.Aud
 		}
 		msg.AudioMessage.ContextInfo.Expiration = proto.Uint32(uint32(*request.BaseRequest.Duration))
 	}
-	msg.AudioMessage.ContextInfo = service.mergeReplyContext(ctx, msg.AudioMessage.ContextInfo, request.ReplyMessageID)
+	msg.AudioMessage.ContextInfo = service.mergeReplyContext(ctx, msg.AudioMessage.ContextInfo, request.ReplyMessageID, dataWaRecipient)
 
 	content := "🎵 Audio"
 
-	ts, err := service.wrapSendMessage(ctx, client, dataWaRecipient, msg, content)
+	ts, err := service.wrapSendMessage(ctx, client, dataWaRecipient, msg, content, whatsmeow.SendRequestExtra{MediaHandle: audioUploaded.Handle})
 	if err != nil {
 		return response, err
 	}
 
+	response.RecipientJID = dataWaRecipient.String()
 	response.MessageID = ts.ID
 	response.Status = fmt.Sprintf("Send audio success %s (server timestamp: %s)", request.BaseRequest.Phone, ts.Timestamp.String())
 	return response, nil
+}
+
+// buildPollCreation uses whatsmeow's builder and preserves the scheduled
+// occurrence's secret, which its durable secret store associates with the ID.
+func buildPollCreation(ctx context.Context, client *whatsmeow.Client, request domainSend.PollRequest) *waE2E.Message {
+	msg := client.BuildPollCreation(request.Question, request.Options, request.MaxAnswer)
+	if secret := whatsapp.PollSecretFromContext(ctx); len(secret) > 0 {
+		msg.MessageContextInfo.MessageSecret = secret
+	}
+	return msg
 }
 
 func (service serviceSend) SendPoll(ctx context.Context, request domainSend.PollRequest) (response domainSend.GenericResponse, err error) {
@@ -1532,7 +1660,7 @@ func (service serviceSend) SendPoll(ctx context.Context, request domainSend.Poll
 
 	content := "📊 " + request.Question
 
-	msg := client.BuildPollCreation(request.Question, request.Options, request.MaxAnswer)
+	msg := buildPollCreation(ctx, client, request)
 
 	if request.BaseRequest.Duration != nil && *request.BaseRequest.Duration > 0 {
 		if msg.PollCreationMessage.ContextInfo == nil {
@@ -1725,95 +1853,29 @@ func (service serviceSend) SendSticker(ctx context.Context, request domainSend.S
 		return response, err
 	}
 
-	var (
-		stickerPath  string
-		deletedItems []string
-		stickerBytes []byte
-	)
-
-	// Resolve absolute base directory for send items
-	absBaseDir, err := filepath.Abs(config.PathSendItems)
+	base, err := filepath.Abs(config.PathSendItems)
 	if err != nil {
-		return response, pkgError.InternalServerError(fmt.Sprintf("failed to resolve base directory: %v", err))
+		return response, pkgError.InternalServerError(fmt.Sprintf("failed to resolve sticker directory: %v", err))
 	}
-
+	dir, err := os.MkdirTemp(base, "sticker_")
+	if err != nil {
+		return response, pkgError.InternalServerError(fmt.Sprintf("failed to create sticker directory: %v", err))
+	}
 	defer func() {
-		// Delete temporary files
-		for _, path := range deletedItems {
-			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-				logrus.Warnf("Failed to cleanup temporary file %s: %v", path, err)
-			}
+		if err := os.RemoveAll(dir); err != nil {
+			logrus.Warnf("Failed to clean up sticker directory: %v", err)
 		}
 	}()
-
-	// Handle sticker from URL or file
-	if request.StickerURL != nil && *request.StickerURL != "" {
-		// Download sticker from URL
-		imageData, _, err := utils.DownloadImageFromURL(*request.StickerURL)
-		if err != nil {
-			return response, pkgError.InternalServerError(fmt.Sprintf("failed to download sticker from URL: %v", err))
-		}
-
-		// Create safe temporary file within base dir
-		f, err := os.CreateTemp(absBaseDir, "sticker_*")
-		if err != nil {
-			return response, pkgError.InternalServerError(fmt.Sprintf("failed to create temp file: %v", err))
-		}
-		stickerPath = f.Name()
-		if _, err := f.Write(imageData); err != nil {
-			f.Close()
-			return response, pkgError.InternalServerError(fmt.Sprintf("failed to write sticker: %v", err))
-		}
-		_ = f.Close()
-		deletedItems = append(deletedItems, stickerPath)
-	} else if request.Sticker != nil {
-		// Create safe temporary file within base dir
-		f, err := os.CreateTemp(absBaseDir, "sticker_*")
-		if err != nil {
-			return response, pkgError.InternalServerError(fmt.Sprintf("failed to create temp file: %v", err))
-		}
-		stickerPath = f.Name()
-		_ = f.Close()
-
-		// Save uploaded file to safe path
-		err = fasthttp.SaveMultipartFile(request.Sticker, stickerPath)
-		if err != nil {
-			return response, pkgError.InternalServerError(fmt.Sprintf("failed to save sticker: %v", err))
-		}
-		deletedItems = append(deletedItems, stickerPath)
+	stickerPath := filepath.Join(dir, "input")
+	if err := saveStickerInput(ctx, request, stickerPath); err != nil {
+		return response, err
 	}
 
-	// Check if input is animated WebP - if so, handle it specially
-	infoCtx, infoCancel := context.WithTimeout(ctx, 5*time.Second)
-	defer infoCancel()
-	isAnimatedSticker, webpWidth, webpHeight := getWebPInfo(infoCtx, stickerPath)
-	if isAnimatedSticker {
-		logrus.Info("Detected animated WebP sticker")
-
-		// Validate dimensions - must be exactly 512x512 for animated stickers
-		if webpWidth != 512 || webpHeight != 512 {
-			return response, pkgError.ValidationError(
-				fmt.Sprintf("animated WebP stickers must be exactly 512x512 pixels (got %dx%d). Please resize your sticker before uploading.", webpWidth, webpHeight))
-		}
-
-		// Validate file size - must be under 500KB
-		fileInfo, statErr := os.Stat(stickerPath)
-		if statErr != nil {
-			return response, pkgError.InternalServerError(fmt.Sprintf("failed to stat sticker file: %v", statErr))
-		}
-		if fileInfo.Size() > 500*1024 {
-			return response, pkgError.ValidationError(
-				fmt.Sprintf("animated WebP stickers must be under 500KB (got %d KB). Please reduce the file size.", fileInfo.Size()/1024))
-		}
-
-		// Use the animated WebP file directly
-		stickerBytes, err = os.ReadFile(stickerPath)
-		if err != nil {
-			return response, pkgError.InternalServerError(fmt.Sprintf("failed to read animated sticker: %v", err))
-		}
-
-		logrus.Infof("Using animated WebP sticker directly: %dx%d, %d bytes", webpWidth, webpHeight, len(stickerBytes))
-
+	stickerBytes, err := animatedStickerBytes(ctx, stickerPath)
+	if err != nil {
+		return response, err
+	}
+	if stickerBytes != nil {
 		// Upload sticker to WhatsApp servers
 		stickerUploaded, err := service.uploadMedia(ctx, client, whatsmeow.MediaImage, stickerBytes, dataWaRecipient)
 		if err != nil {
@@ -1830,8 +1892,8 @@ func (service serviceSend) SendSticker(ctx context.Context, request domainSend.S
 				FileSHA256:    stickerUploaded.FileSHA256,
 				FileEncSHA256: stickerUploaded.FileEncSHA256,
 				MediaKey:      stickerUploaded.MediaKey,
-				Width:         proto.Uint32(uint32(webpWidth)),
-				Height:        proto.Uint32(uint32(webpHeight)),
+				Width:         proto.Uint32(stickerMaxEdge),
+				Height:        proto.Uint32(stickerMaxEdge),
 				IsAnimated:    proto.Bool(true),
 			},
 		}
@@ -1850,12 +1912,12 @@ func (service serviceSend) SendSticker(ctx context.Context, request domainSend.S
 			msg.StickerMessage.ContextInfo.Expiration = proto.Uint32(uint32(*request.BaseRequest.Duration))
 		}
 
-		msg.StickerMessage.ContextInfo = service.mergeReplyContext(ctx, msg.StickerMessage.ContextInfo, request.ReplyMessageID)
+		msg.StickerMessage.ContextInfo = service.mergeReplyContext(ctx, msg.StickerMessage.ContextInfo, request.ReplyMessageID, dataWaRecipient)
 
 		content := "🎨 Animated Sticker"
 
 		// Send the animated sticker message
-		ts, err := service.wrapSendMessage(ctx, client, dataWaRecipient, msg, content)
+		ts, err := service.wrapSendMessage(ctx, client, dataWaRecipient, msg, content, whatsmeow.SendRequestExtra{MediaHandle: stickerUploaded.Handle})
 		if err != nil {
 			return response, err
 		}
@@ -1865,14 +1927,17 @@ func (service serviceSend) SendSticker(ctx context.Context, request domainSend.S
 		return response, nil
 	}
 
-	// Convert image to WebP format for sticker (512x512 max size)
-	srcImage, err := imaging.Open(stickerPath)
+	// Convert image to WebP format for sticker (512x512 max size).
+	// Header dimensions are checked before the raster is allocated.
+	srcImage, err := openStickerImage(stickerPath)
 	if err != nil {
-		// Fallback for animated WebP (imaging.Open doesn't support animated WebP)
-		logrus.Warnf("imaging.Open failed for %s: %v. Trying animated WebP fallback...", stickerPath, err)
+		if errors.Is(err, utils.ErrImageTooLarge) {
+			return response, pkgError.InternalServerError(fmt.Sprintf("sticker image exceeds pixel budget: %v", err))
+		}
+		// Fallback for animated WebP (the still decoder does not support it).
+		logrus.Warnf("sticker decode failed for %s: %v. Trying animated WebP fallback...", stickerPath, err)
 
-		fallbackPngPath := filepath.Join(absBaseDir, fmt.Sprintf("fallback_%s.png", fiberUtils.UUIDv4()))
-		deletedItems = append(deletedItems, fallbackPngPath)
+		fallbackPngPath := filepath.Join(dir, "fallback.png")
 
 		convertCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
@@ -1888,8 +1953,7 @@ func (service serviceSend) SendSticker(ctx context.Context, request domainSend.S
 		if _, lookErr := exec.LookPath("webpmux"); lookErr == nil {
 			if _, lookErr := exec.LookPath("dwebp"); lookErr == nil {
 				logrus.Info("Trying webpmux to extract first frame from animated WebP...")
-				extractedFramePath := filepath.Join(absBaseDir, fmt.Sprintf("frame_%s.webp", fiberUtils.UUIDv4()))
-				deletedItems = append(deletedItems, extractedFramePath)
+				extractedFramePath := filepath.Join(dir, "frame.webp")
 
 				cmdWebpmux := exec.CommandContext(convertCtx, "webpmux", "-get", "frame", "1", stickerPath, "-o", extractedFramePath)
 				var stderrWebpmux bytes.Buffer
@@ -1915,33 +1979,22 @@ func (service serviceSend) SendSticker(ctx context.Context, request domainSend.S
 			return response, pkgError.InternalServerError(fmt.Sprintf("failed to open image for sticker conversion: %v (animated WebP requires webpmux and dwebp tools)", err))
 		}
 
-		srcImage, err = imaging.Open(fallbackPngPath)
+		srcImage, err = openStickerImage(fallbackPngPath)
 		if err != nil {
 			return response, pkgError.InternalServerError(fmt.Sprintf("failed to open fallback PNG image: %v", err))
 		}
 		logrus.Info("Fallback conversion successful")
 	}
 
-	// Resize image to max 512x512 maintaining aspect ratio
-	bounds := srcImage.Bounds()
-	width := bounds.Dx()
-	height := bounds.Dy()
-
-	if width > 512 || height > 512 {
-		if width > height {
-			srcImage = imaging.Resize(srcImage, 512, 0, imaging.Lanczos)
-		} else {
-			srcImage = imaging.Resize(srcImage, 0, 512, imaging.Lanczos)
-		}
-	}
+	// Fit inside 512x512. Both edges are capped; a narrow source is not
+	// stretched by deriving an unbounded height from a fixed width.
+	srcImage = utils.FitBox(srcImage, stickerMaxEdge, stickerMaxEdge)
 
 	// Convert to WebP using external command (ffmpeg or cwebp)
-	webpPath := filepath.Join(absBaseDir, fmt.Sprintf("sticker_%s.webp", fiberUtils.UUIDv4()))
-	deletedItems = append(deletedItems, webpPath)
+	webpPath := filepath.Join(dir, "sticker.webp")
 
 	// First save as PNG temporarily
-	pngPath := filepath.Join(absBaseDir, fmt.Sprintf("temp_%s.png", fiberUtils.UUIDv4()))
-	deletedItems = append(deletedItems, pngPath)
+	pngPath := filepath.Join(dir, "temp.png")
 
 	err = imaging.Save(srcImage, pngPath)
 	if err != nil {
@@ -2016,12 +2069,12 @@ func (service serviceSend) SendSticker(ctx context.Context, request domainSend.S
 		msg.StickerMessage.ContextInfo.Expiration = proto.Uint32(uint32(*request.BaseRequest.Duration))
 	}
 
-	msg.StickerMessage.ContextInfo = service.mergeReplyContext(ctx, msg.StickerMessage.ContextInfo, request.ReplyMessageID)
+	msg.StickerMessage.ContextInfo = service.mergeReplyContext(ctx, msg.StickerMessage.ContextInfo, request.ReplyMessageID, dataWaRecipient)
 
 	content := "🎨 Sticker"
 
 	// Send the sticker message
-	ts, err := service.wrapSendMessage(ctx, client, dataWaRecipient, msg, content)
+	ts, err := service.wrapSendMessage(ctx, client, dataWaRecipient, msg, content, whatsmeow.SendRequestExtra{MediaHandle: stickerUploaded.Handle})
 	if err != nil {
 		return response, err
 	}
@@ -2031,7 +2084,27 @@ func (service serviceSend) SendSticker(ctx context.Context, request domainSend.S
 	return response, nil
 }
 
+func saveStickerInput(ctx context.Context, request domainSend.StickerRequest, path string) error {
+	if request.StickerURL != nil && *request.StickerURL != "" {
+		data, _, err := utils.DownloadStickerFromURL(ctx, *request.StickerURL)
+		if err != nil {
+			return pkgError.InternalServerError(fmt.Sprintf("failed to download sticker from URL: %v", err))
+		}
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			return pkgError.InternalServerError(fmt.Sprintf("failed to write downloaded sticker: %v", err))
+		}
+	} else if err := fasthttp.SaveMultipartFile(request.Sticker, path); err != nil {
+		return pkgError.InternalServerError(fmt.Sprintf("failed to save sticker upload: %v", err))
+	}
+	return nil
+}
+
+// uploadMedia uploads media for a send to recipient, using the newsletter
+// upload for newsletter recipients.
 func (service serviceSend) uploadMedia(ctx context.Context, client *whatsmeow.Client, mediaType whatsmeow.MediaType, media []byte, recipient types.JID) (uploaded whatsmeow.UploadResponse, err error) {
+	if service.uploadMediaFn != nil {
+		return service.uploadMediaFn(ctx, client, mediaType, media, recipient)
+	}
 	return uploadMediaForRecipient(ctx, client, mediaType, media, recipient)
 }
 
@@ -2046,11 +2119,11 @@ func uploadMediaForRecipient(ctx context.Context, client *whatsmeow.Client, medi
 
 // getWebPInfo returns whether the file is animated WebP and its dimensions.
 // It validates the file exists and is a regular file before executing webpmux.
-func getWebPInfo(ctx context.Context, filePath string) (isAnimated bool, width int, height int) {
+func getWebPInfo(ctx context.Context, filePath string) (isAnimated bool, width int, height int, delays []int) {
 	// Validate file exists and is a regular file (prevents command injection)
 	fileInfo, err := os.Stat(filePath)
 	if err != nil || !fileInfo.Mode().IsRegular() {
-		return false, 0, 0
+		return false, 0, 0, nil
 	}
 
 	// Clean path to prevent path traversal
@@ -2059,9 +2132,13 @@ func getWebPInfo(ctx context.Context, filePath string) (isAnimated bool, width i
 	cmd := exec.CommandContext(ctx, "webpmux", "-info", cleanPath)
 	output, err := cmd.Output()
 	if err != nil {
-		return false, 0, 0
+		return false, 0, 0, nil
 	}
 
+	return parseWebPInfo(output)
+}
+
+func parseWebPInfo(output []byte) (isAnimated bool, width int, height int, delays []int) {
 	outputStr := string(output)
 	isAnimated = strings.Contains(strings.ToLower(outputStr), "animation")
 
@@ -2073,25 +2150,30 @@ func getWebPInfo(ctx context.Context, filePath string) (isAnimated bool, width i
 		height, errH = strconv.Atoi(matches[2])
 		if errW != nil || errH != nil {
 			logrus.Warnf("Failed to parse WebP dimensions from '%s': width=%v, height=%v", outputStr, errW, errH)
-			return isAnimated, 0, 0
+			return isAnimated, 0, 0, nil
 		}
 	}
 
-	return isAnimated, width, height
+	if isAnimated {
+		delays = webPFrameDelays(outputStr)
+	}
+	return isAnimated, width, height, delays
 }
 
-func (service serviceSend) getDefaultEphemeralExpiration(jid string) (expiration uint32) {
+// getDefaultEphemeralExpiration returns the disappearing-message timer this
+// device has stored for the chat. Another device's timer for the same chat is
+// not this device's setting, so the lookup is device-scoped.
+func (service serviceSend) getDefaultEphemeralExpiration(ctx context.Context, jids ...string) (expiration uint32) {
 	expiration = 0
-	if jid == "" {
+	if service.chatStorageRepo == nil {
+		return expiration
+	}
+	deviceID := storageDeviceID(ctx)
+	if deviceID == "" {
 		return expiration
 	}
 
-	chat, err := service.chatStorageRepo.GetChat(jid)
-	if err != nil {
-		return expiration
-	}
-
-	if chat != nil && chat.EphemeralExpiration != 0 {
+	if chat := storedChat(service.chatStorageRepo, deviceID, jids...); chat != nil && chat.EphemeralExpiration != 0 {
 		expiration = chat.EphemeralExpiration
 	}
 

@@ -3,8 +3,10 @@ package usecase
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/config"
 	domainChat "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chat"
 	domainChatStorage "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chatstorage"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/whatsapp"
@@ -13,7 +15,10 @@ import (
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/validations"
 	"github.com/sirupsen/logrus"
 	"go.mau.fi/whatsmeow/appstate"
+	"go.mau.fi/whatsmeow/proto/waCommon"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
+	"google.golang.org/protobuf/proto"
 )
 
 type serviceChat struct {
@@ -31,16 +36,31 @@ func (service serviceChat) ListChats(ctx context.Context, request domainChat.Lis
 		return response, err
 	}
 
-	chatDisplayNameResolver := whatsapp.NewChatDisplayNameResolver(ctx, whatsapp.ClientFromContext(ctx))
+	// An empty device filter would list every device's chats.
+	deviceID := storageDeviceID(ctx)
+	if deviceID == "" {
+		return response, fmt.Errorf("device identification required")
+	}
+
+	client := whatsapp.ClientFromContext(ctx)
+	chatDisplayNameResolver := whatsapp.NewChatDisplayNameResolver(ctx, client)
 
 	// Create filter from request
 	filter := &domainChatStorage.ChatFilter{
-		DeviceID:   deviceIDFromContext(ctx),
+		DeviceID:   deviceID,
 		Limit:      request.Limit,
 		Offset:     request.Offset,
 		SearchName: request.Search,
 		HasMedia:   request.HasMedia,
 		IsArchived: request.Archived,
+	}
+
+	if request.Search != "" && client != nil && client.Store != nil && client.Store.Contacts != nil {
+		names, err := service.chatStorageRepo.GetPrivateChatNames(deviceID)
+		if err != nil {
+			return response, err
+		}
+		filter.ContactNames = chatDisplayNameResolver.SearchNames(ctx, names)
 	}
 
 	// Get chats from storage
@@ -64,10 +84,10 @@ func (service serviceChat) ListChats(ctx context.Context, request domainChat.Lis
 		chatInfo := domainChat.ChatInfo{
 			JID:                 chat.JID,
 			Name:                chatDisplayNameResolver.Resolve(ctx, chat.JID, chat.Name),
-			LastMessageTime:     chat.LastMessageTime.Format(time.RFC3339),
+			LastMessageTime:     formatTimestamp(chat.LastMessageTime),
 			EphemeralExpiration: chat.EphemeralExpiration,
-			CreatedAt:           chat.CreatedAt.Format(time.RFC3339),
-			UpdatedAt:           chat.UpdatedAt.Format(time.RFC3339),
+			CreatedAt:           formatTimestamp(chat.CreatedAt),
+			UpdatedAt:           formatTimestamp(chat.UpdatedAt),
 			Archived:            chat.Archived,
 		}
 		chatInfos = append(chatInfos, chatInfo)
@@ -201,7 +221,7 @@ func (service serviceChat) GetChatMessages(ctx context.Context, request domainCh
 			SenderJID:         message.Sender,
 			SenderDisplayName: senderDisplayNameCache.Resolve(ctx, message.Sender, message.IsFromMe, ""),
 			Content:           message.Content,
-			Timestamp:         message.Timestamp.Format(time.RFC3339),
+			Timestamp:         formatTimestamp(message.Timestamp),
 			IsFromMe:          message.IsFromMe,
 			MediaType:         message.MediaType,
 			CallMetadata:      message.CallMetadata,
@@ -210,8 +230,8 @@ func (service serviceChat) GetChatMessages(ctx context.Context, request domainCh
 			Filename:          message.Filename,
 			URL:               message.URL,
 			FileLength:        message.FileLength,
-			CreatedAt:         message.CreatedAt.Format(time.RFC3339),
-			UpdatedAt:         message.UpdatedAt.Format(time.RFC3339),
+			CreatedAt:         formatTimestamp(message.CreatedAt),
+			UpdatedAt:         formatTimestamp(message.UpdatedAt),
 		}
 		if len(message.Reactions) > 0 {
 			messageInfo.Reactions = make([]domainChat.ReactionInfo, 0, len(message.Reactions))
@@ -221,7 +241,7 @@ func (service serviceChat) GetChatMessages(ctx context.Context, request domainCh
 					SenderJID:         reaction.ReactorJID,
 					SenderDisplayName: senderDisplayNameCache.Resolve(ctx, reaction.ReactorJID, reaction.IsFromMe, ""),
 					IsFromMe:          reaction.IsFromMe,
-					Timestamp:         reaction.Timestamp.Format(time.RFC3339),
+					Timestamp:         formatTimestamp(reaction.Timestamp),
 				})
 			}
 		}
@@ -232,10 +252,10 @@ func (service serviceChat) GetChatMessages(ctx context.Context, request domainCh
 	chatInfo := domainChat.ChatInfo{
 		JID:                 chat.JID,
 		Name:                chatDisplayNameResolver.Resolve(ctx, chat.JID, chat.Name),
-		LastMessageTime:     chat.LastMessageTime.Format(time.RFC3339),
+		LastMessageTime:     formatTimestamp(chat.LastMessageTime),
 		EphemeralExpiration: chat.EphemeralExpiration,
-		CreatedAt:           chat.CreatedAt.Format(time.RFC3339),
-		UpdatedAt:           chat.UpdatedAt.Format(time.RFC3339),
+		CreatedAt:           formatTimestamp(chat.CreatedAt),
+		UpdatedAt:           formatTimestamp(chat.UpdatedAt),
 		Archived:            chat.Archived,
 	}
 
@@ -258,6 +278,47 @@ func (service serviceChat) GetChatMessages(ctx context.Context, request domainCh
 	}).Info("Retrieved chat messages successfully")
 
 	return response, nil
+}
+
+// storageDeviceID returns the identity chat storage files this request's rows
+// under: the device in the context, or, for a caller that carries no device
+// (the single-device fallback of ClientFromContext), the account of the client
+// that fallback selects. It returns "" when neither is known; callers must then
+// refuse a read rather than run it without a device filter.
+func storageDeviceID(ctx context.Context) string {
+	if deviceID := deviceIDFromContext(ctx); deviceID != "" {
+		return deviceID
+	}
+	if client := whatsapp.ClientFromContext(ctx); client != nil && client.Store != nil && client.Store.ID != nil {
+		return client.Store.ID.ToNonAD().String()
+	}
+	return ""
+}
+
+// chatKeys orders the keys a request's stored chat is looked up under. A chat saved
+// under @lid keeps that key, and sending creates the phone row without its timer, so
+// an @lid request reads its own row first. Any other spelling reads the JID WhatsApp
+// registered first, since a row under the typed spelling is stale.
+func chatKeys(requested string, resolved types.JID) []string {
+	if strings.HasSuffix(requested, "@"+types.HiddenUserServer) {
+		return []string{requested, resolved.String()}
+	}
+	return []string{resolved.String(), requested}
+}
+
+// storedChat returns the device's chat under the first key that has one. A failed
+// read ends the lookup, since a later key's row is the stale one.
+func storedChat(repo domainChatStorage.IChatStorageRepository, deviceID string, keys ...string) *domainChatStorage.Chat {
+	for _, key := range keys {
+		chat, err := repo.GetChatByDevice(deviceID, key)
+		if err != nil {
+			return nil
+		}
+		if chat != nil {
+			return chat
+		}
+	}
+	return nil
 }
 
 func deviceIDFromContext(ctx context.Context) string {
@@ -343,7 +404,7 @@ func (service serviceChat) SetDisappearingTimer(ctx context.Context, request dom
 	}
 
 	// Update local storage immediately for consistency
-	if existingChat, _ := service.chatStorageRepo.GetChatByDevice(deviceIDFromContext(ctx), request.ChatJID); existingChat != nil {
+	if existingChat := storedChat(service.chatStorageRepo, deviceIDFromContext(ctx), chatKeys(request.ChatJID, targetJID)...); existingChat != nil {
 		existingChat.EphemeralExpiration = request.TimerSeconds
 		_ = service.chatStorageRepo.StoreChat(existingChat)
 	}
@@ -407,7 +468,7 @@ func (service serviceChat) ArchiveChat(ctx context.Context, request domainChat.A
 	}
 
 	// Update local storage immediately for consistency
-	if existingChat, _ := service.chatStorageRepo.GetChatByDevice(deviceIDFromContext(ctx), request.ChatJID); existingChat != nil {
+	if existingChat := storedChat(service.chatStorageRepo, deviceIDFromContext(ctx), chatKeys(request.ChatJID, targetJID)...); existingChat != nil {
 		existingChat.Archived = request.Archived
 		_ = service.chatStorageRepo.StoreChat(existingChat)
 	}
@@ -418,6 +479,154 @@ func (service serviceChat) ArchiveChat(ctx context.Context, request domainChat.A
 	}).Info("Chat archive operation completed successfully")
 
 	return response, nil
+}
+
+// MarkChatAsRead marks a chat as read or unread through an app state patch,
+// like "Mark as read" and "Mark as unread" in WhatsApp. It sends no read
+// receipts.
+func (service serviceChat) MarkChatAsRead(ctx context.Context, request domainChat.MarkChatAsReadRequest) (response domainChat.MarkChatAsReadResponse, err error) {
+	if err = validations.ValidateMarkChatAsRead(ctx, &request); err != nil {
+		return response, err
+	}
+
+	client := whatsapp.ClientFromContext(ctx)
+	if client == nil {
+		return response, pkgError.ErrWaCLI
+	}
+
+	// Validate JID and ensure connection
+	targetJID, err := utils.ValidateJidWithLogin(client, request.ChatJID)
+	if err != nil {
+		return response, err
+	}
+
+	read := *request.Read
+
+	var lids store.LIDStore
+	if client.Store != nil {
+		lids = client.Store.LIDs
+	}
+	if err = service.sendMarkChatAsRead(ctx, lids, client.SendAppState, request.ChatJID, targetJID, read); err != nil {
+		return response, err
+	}
+
+	// Build response
+	response.Status = "success"
+	response.ChatJID = request.ChatJID
+	response.Read = read
+
+	if read {
+		response.Message = "Chat marked as read successfully"
+	} else {
+		response.Message = "Chat marked as unread successfully"
+	}
+
+	logrus.WithFields(logrus.Fields{
+		"chat_jid": request.ChatJID,
+		"read":     read,
+	}).Info("Chat read state operation completed successfully")
+
+	return response, nil
+}
+
+// appStateSender sends an app state patch; it is client.SendAppState outside
+// tests.
+type appStateSender func(context.Context, appstate.PatchInfo) error
+
+// sendMarkChatAsRead builds the read or unread patch for a chat and sends it.
+// Nothing is sent when the chat's LID mapping or its last stored message cannot
+// be looked up, since an incomplete lookup could name an older message as the end
+// of the range.
+func (service serviceChat) sendMarkChatAsRead(ctx context.Context, lids store.LIDStore, send appStateSender, requested string, target types.JID, read bool) error {
+	// The message range names the newest message the flag applies to. Without
+	// a stored message, BuildMarkChatAsRead falls back to the current time.
+	// Rows of the same chat can sit under its phone JID and its LID.
+	target = target.ToNonAD()
+	keys := chatKeys(requested, target)
+	if parsed := utils.FormatJID(requested); !parsed.IsEmpty() {
+		keys = append(keys, parsed.String())
+	}
+	other, err := counterpartJID(ctx, lids, target)
+	if err != nil {
+		logrus.WithError(err).WithField("chat_jid", requested).Error("Failed to look up the chat's LID mapping")
+		return err
+	}
+	if !other.IsEmpty() {
+		keys = append(keys, other.String())
+	}
+	lastTimestamp, lastKey, err := service.lastMessageKey(ctx, storageDeviceID(ctx), target, keys...)
+	if err != nil {
+		logrus.WithError(err).WithField("chat_jid", requested).Error("Failed to look up the last stored message")
+		return err
+	}
+	patchInfo := appstate.BuildMarkChatAsRead(target, read, lastTimestamp, lastKey)
+
+	if err = send(ctx, patchInfo); err != nil {
+		logrus.WithError(err).WithFields(logrus.Fields{
+			"chat_jid": requested,
+			"read":     read,
+		}).Error("Failed to send mark chat as read app state")
+		return err
+	}
+	return nil
+}
+
+// counterpartJID returns the other key a user chat can be stored under: the LID
+// of a phone JID, or the phone JID of a LID. Unlike utils.ResolvePhoneToLID and
+// utils.ResolveLIDToPhone it keeps a failed lookup apart from a missing
+// mapping: a chat that is not a user chat or has no mapping returns an empty
+// JID and no error, and a failed lookup returns the error.
+func counterpartJID(ctx context.Context, lids store.LIDStore, jid types.JID) (types.JID, error) {
+	if lids == nil {
+		return types.JID{}, nil
+	}
+	switch jid.Server {
+	case types.DefaultUserServer:
+		lid, err := lids.GetLIDForPN(ctx, jid)
+		if err != nil {
+			return types.JID{}, fmt.Errorf("look up LID for %s: %w", jid.String(), err)
+		}
+		return lid, nil
+	case types.HiddenUserServer:
+		phone, err := lids.GetPNForLID(ctx, jid)
+		if err != nil {
+			return types.JID{}, fmt.Errorf("look up phone number for %s: %w", jid.String(), err)
+		}
+		return phone, nil
+	default:
+		return types.JID{}, nil
+	}
+}
+
+// lastMessageKey returns the timestamp and key of the newest stored message of
+// a chat across all the keys it may be stored under. It returns a zero time and
+// a nil key when the device or the chat has no stored message.
+func (service serviceChat) lastMessageKey(ctx context.Context, deviceID string, target types.JID, keys ...string) (time.Time, *waCommon.MessageKey, error) {
+	if deviceID == "" || service.chatStorageRepo == nil {
+		return time.Time{}, nil, nil
+	}
+	newest, err := service.chatStorageRepo.GetNewestMessageAnchor(ctx, deviceID, keys...)
+	if err != nil {
+		return time.Time{}, nil, err
+	}
+	if newest == nil {
+		return time.Time{}, nil, nil
+	}
+
+	messageKey := &waCommon.MessageKey{
+		RemoteJID: proto.String(target.String()),
+		FromMe:    proto.Bool(newest.IsFromMe),
+		ID:        proto.String(newest.ID),
+	}
+	if !newest.IsFromMe && target.Server != types.DefaultUserServer && target.Server != types.HiddenUserServer && target.Server != types.MessengerServer {
+		participant := utils.FormatJID(newest.Sender)
+		// Legacy group rows can contain the group itself instead of the sender.
+		if participant.User == "" || !isUserSenderServer(participant.Server) {
+			return newest.Timestamp, nil, nil
+		}
+		messageKey.Participant = proto.String(participant.String())
+	}
+	return newest.Timestamp, messageKey, nil
 }
 
 // RequestChatHistory asks the phone for older messages of a chat (what
@@ -445,7 +654,12 @@ func (service serviceChat) RequestChatHistory(ctx context.Context, request domai
 	// Resolve the anchor before touching the network: a chat with no stored
 	// messages has nothing for the phone to anchor an on-demand sync on, so
 	// fail fast on that instead of requiring a live connection first.
-	oldest, err := service.chatStorageRepo.GetOldestMessageByDevice(deviceID, request.ChatJID)
+	// Stored rows use the full JID, so normalize a bare or +-prefixed number offline.
+	lookupJID := request.ChatJID
+	if parsed, parseErr := utils.ParseJID(request.ChatJID); parseErr == nil {
+		lookupJID = parsed.String()
+	}
+	oldest, err := service.chatStorageRepo.GetOldestMessageByDevice(deviceID, lookupJID)
 	if err != nil {
 		logrus.WithError(err).WithField("chat_jid", request.ChatJID).Error("Failed to look up oldest stored message")
 		return response, err
@@ -483,7 +697,7 @@ func (service serviceChat) RequestChatHistory(ctx context.Context, request domai
 	response.ChatJID = request.ChatJID
 	response.RequestedCount = request.Count
 	response.AnchorMessageID = oldest.ID
-	response.AnchorTimestamp = oldest.Timestamp.Format(time.RFC3339)
+	response.AnchorTimestamp = formatTimestamp(oldest.Timestamp)
 
 	logrus.WithFields(logrus.Fields{
 		"chat_jid":          request.ChatJID,
@@ -492,4 +706,13 @@ func (service serviceChat) RequestChatHistory(ctx context.Context, request domai
 	}).Info("Requested on-demand chat history successfully")
 
 	return response, nil
+}
+
+// formatTimestamp renders a response timestamp as RFC3339 in config.AppLocation.
+// A zero time keeps its UTC form instead of turning into a local-mean-time offset.
+func formatTimestamp(t time.Time) string {
+	if t.IsZero() {
+		return t.Format(time.RFC3339)
+	}
+	return t.In(config.AppLocation).Format(time.RFC3339)
 }

@@ -1,9 +1,14 @@
 package utils
 
 import (
+	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 
+	"github.com/stretchr/testify/require"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -419,6 +424,50 @@ func TestBuildProductPayload(t *testing.T) {
 	}
 }
 
+func TestProductSalePrice(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		sale     *int64
+		wantJSON string
+		wantText string
+	}{
+		{"absent", nil, "", "Product: Sample (USD 10.00)"},
+		{"zero", proto.Int64(0), "0", "Product: Sample (USD 0.00)"},
+		{"positive", proto.Int64(7500), "7500", "Product: Sample (USD 7.50)"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			msg := &waE2E.Message{ProductMessage: &waE2E.ProductMessage{Product: &waE2E.ProductMessage_ProductSnapshot{
+				Title: proto.String("Sample"), CurrencyCode: proto.String("USD"),
+				PriceAmount1000: proto.Int64(10000), SalePriceAmount1000: tt.sale,
+			}}}
+			data, err := json.Marshal(BuildProductPayload(msg))
+			require.NoError(t, err)
+			var fields map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(data, &fields))
+			require.Equal(t, tt.wantJSON, string(fields["sale_price_amount_1000"]))
+			require.Equal(t, tt.wantText, ExtractMessageTextFromProto(msg))
+
+			var decoded BusinessProduct
+			require.NoError(t, json.Unmarshal(data, &decoded))
+			encoded, err := json.Marshal(decoded)
+			require.NoError(t, err)
+			require.JSONEq(t, string(data), string(encoded))
+		})
+	}
+}
+
+func TestProductSalePriceUsesCurrentScalarValue(t *testing.T) {
+	source := &waE2E.ProductMessage_ProductSnapshot{SalePriceAmount1000: proto.Int64(0)}
+	payload := BuildProductPayload(&waE2E.Message{ProductMessage: &waE2E.ProductMessage{Product: source}})
+	payload.SalePriceAmount1000 = 2500
+	require.Zero(t, source.GetSalePriceAmount1000(), "changing the payload changed the source sale price")
+	for _, product := range []BusinessProduct{*payload, {SalePriceAmount1000: 2500}} {
+		data, err := json.Marshal(product)
+		require.NoError(t, err)
+		require.JSONEq(t, `{"sale_price_amount_1000":2500}`, string(data))
+	}
+}
+
 func TestBuildSelectionPayloadListReplyWithoutTitle(t *testing.T) {
 	selection := BuildSelectionPayload(listReplyWithoutTitle())
 	if selection == nil || selection.Kind != "list" || selection.SelectedID != "row-void-pnr" {
@@ -475,5 +524,91 @@ func TestBuildButtonsPayloadTopLevelInteractive(t *testing.T) {
 		Body: &waE2E.InteractiveMessage_Body{Text: proto.String("só texto")},
 	}}); got != nil {
 		t.Fatalf("interactive without buttons should not produce a payload: %+v", got)
+	}
+}
+
+func nestCarouselSummary(body string, levels int) *waE2E.InteractiveMessage {
+	msg := &waE2E.InteractiveMessage{Body: &waE2E.InteractiveMessage_Body{Text: proto.String(body)}}
+	for i := 0; i < levels; i++ {
+		msg = &waE2E.InteractiveMessage{
+			InteractiveMessage: &waE2E.InteractiveMessage_CarouselMessage_{
+				CarouselMessage: &waE2E.InteractiveMessage_CarouselMessage{
+					Cards: []*waE2E.InteractiveMessage{msg},
+				},
+			},
+		}
+	}
+	return msg
+}
+
+func TestFormatInteractiveMessageSummaryBoundsNestedCarousel(t *testing.T) {
+	leaf := strings.Repeat("LeafText", 40)
+	deep := nestCarouselSummary(leaf, 12)
+	start := time.Now()
+	got := FormatInteractiveMessageSummary(deep)
+	if time.Since(start) > time.Second {
+		t.Fatalf("nested summary took %s", time.Since(start))
+	}
+	if strings.Contains(got, "LeafText") {
+		t.Fatalf("depth limit kept the leaf: %q", got)
+	}
+	if len(got) > interactiveSummaryMaxBytes {
+		t.Fatalf("len %d exceeds budget %d", len(got), interactiveSummaryMaxBytes)
+	}
+
+	shallow := nestCarouselSummary("Shoes", 1)
+	got = FormatInteractiveMessageSummary(shallow)
+	if got != "Card 1: Shoes" {
+		t.Fatalf("shallow carousel = %q", got)
+	}
+
+	huge := strings.Repeat("B", interactiveSummaryMaxBytes*3)
+	got = FormatInteractiveMessageSummary(&waE2E.InteractiveMessage{
+		Body: &waE2E.InteractiveMessage_Body{Text: proto.String(huge)},
+	})
+	if len(got) > interactiveSummaryMaxBytes {
+		t.Fatalf("output %d exceeds %d", len(got), interactiveSummaryMaxBytes)
+	}
+	if !strings.HasPrefix(got, "BBB") {
+		t.Fatalf("truncated summary lost the body: %q", got)
+	}
+}
+
+func TestFormatInteractiveMessageSummaryCutsAtRuneBoundary(t *testing.T) {
+	summarize := func(body string) string {
+		return FormatInteractiveMessageSummary(&waE2E.InteractiveMessage{
+			Body: &waE2E.InteractiveMessage_Body{Text: proto.String(body)},
+		})
+	}
+
+	got := summarize("\xff" + strings.Repeat("A", 20000))
+	if len(got) != interactiveSummaryMaxBytes || !strings.HasPrefix(got, "\xffAAA") {
+		t.Fatalf("an invalid byte before the cut dropped the text: len %d, prefix %q", len(got), got[:min(len(got), 8)])
+	}
+
+	got = summarize("A" + strings.Repeat("é", interactiveSummaryMaxBytes))
+	if !utf8.ValidString(got) || len(got) != interactiveSummaryMaxBytes-1 {
+		t.Fatalf("cut split a rune: len %d, valid %v", len(got), utf8.ValidString(got))
+	}
+}
+
+func TestFormatInteractiveMessageSummaryFullBodyDropsButtons(t *testing.T) {
+	body := strings.Repeat("B", interactiveSummaryMaxBytes)
+	button := &waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton{
+		Name:             proto.String("cta_url"),
+		ButtonParamsJSON: proto.String(`{"display_text":"` + strings.Repeat("L", 4096) + `","url":"https://acme.example/track"}`),
+	}
+	buttons := make([]*waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton, 1000)
+	for i := range buttons {
+		buttons[i] = button
+	}
+	got := FormatInteractiveMessageSummary(&waE2E.InteractiveMessage{
+		Body: &waE2E.InteractiveMessage_Body{Text: proto.String(body)},
+		InteractiveMessage: &waE2E.InteractiveMessage_NativeFlowMessage_{NativeFlowMessage: &waE2E.InteractiveMessage_NativeFlowMessage{
+			Buttons: buttons,
+		}},
+	})
+	if got != body {
+		t.Fatalf("summary after a full body = len %d, want the body alone (len %d)", len(got), len(body))
 	}
 }

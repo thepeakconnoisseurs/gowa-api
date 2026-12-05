@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/config"
@@ -63,7 +64,7 @@ func TestNewClient_TrimsTrailingSlashAndMapsConfig(t *testing.T) {
 		{"empty url stays empty", "", "tok-123", "", "tok-123"},
 		// Tokens/URLs from Docker secret files, .env lines, or shell heredocs
 		// commonly carry surrounding whitespace or a trailing newline. An
-		// untrimmed token yields a malformed "api_access_token" header and a
+		// untrimmed token yields a malformed "api-access-token" header and a
 		// 401 from Chatwoot (issue #674); a newline on the URL survives the
 		// slash trim and corrupts every endpoint. Both must be trimmed.
 		{"token with trailing newline", "https://chatwoot.example.com", "tok-123\n", "https://chatwoot.example.com", "tok-123"},
@@ -741,16 +742,99 @@ func TestFindOrCreateConversation_CreatesWhenNotFound(t *testing.T) {
 	}
 }
 
-func TestFindOrCreateConversation_SwallowsFindErrorThenCreates(t *testing.T) {
-	// Listing conversations failing is logged but NOT propagated: the method
-	// still proceeds to create. This codifies the current swallow-and-create
-	// behavior — a find error must not block conversation creation.
+// TestFindOrCreateConversation_ListFailureCreatesNothing: when the contact's
+// conversations cannot be read, no conversation is created. The contact may
+// well have an open one, and a new thread would split the customer's
+// messages over two conversations. The error keeps its status, so a transient
+// failure is retried by the caller and the message lands in the right thread
+// once the list can be read again.
+func TestFindOrCreateConversation_ListFailureCreatesNothing(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status    int
+		retryable bool
+	}{
+		"server error":      {http.StatusInternalServerError, true},
+		"bad gateway":       {http.StatusBadGateway, true},
+		"too many requests": {http.StatusTooManyRequests, true},
+		"unauthorized":      {http.StatusUnauthorized, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var creates atomic.Int32
+			listFails := atomic.Bool{}
+			listFails.Store(true)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && listFails.Load():
+					writeJSON(t, w, tc.status, map[string]any{"error": "find failed"})
+				case r.Method == http.MethodGet:
+					writeJSON(t, w, http.StatusOK, map[string]any{"payload": []map[string]any{{"id": 20, "inbox_id": 2, "status": "open"}}})
+				case r.Method == http.MethodPost:
+					creates.Add(1)
+					writeJSON(t, w, http.StatusOK, map[string]any{"payload": map[string]any{"id": 800}})
+				default:
+					t.Fatalf("unexpected request: %s %s", r.Method, r.URL.String())
+				}
+			}))
+			defer server.Close()
+
+			c := newTestClient(t, server.URL)
+			conv, err := c.FindOrCreateConversation(7, "")
+			if err == nil {
+				t.Fatalf("FindOrCreateConversation returned conversation %+v for an unreadable conversation list", conv)
+			}
+			if creates.Load() != 0 {
+				t.Fatalf("%d conversation(s) were created although the contact's conversations could not be read", creates.Load())
+			}
+			var statusErr *HTTPStatusError
+			if !errors.As(err, &statusErr) || statusErr.StatusCode != tc.status {
+				t.Fatalf("error = %v, want it to carry status %d", err, tc.status)
+			}
+			if Retryable(err) != tc.retryable {
+				t.Fatalf("Retryable(%v) = %v, want %v", err, Retryable(err), tc.retryable)
+			}
+
+			// The retry, once Chatwoot answers again, finds the open
+			// conversation and still creates nothing.
+			listFails.Store(false)
+			conv, err = c.FindOrCreateConversation(7, "")
+			if err != nil || conv == nil || conv.ID != 20 {
+				t.Fatalf("retry = %+v, %v; want the existing conversation 20", conv, err)
+			}
+			if creates.Load() != 0 {
+				t.Fatalf("%d conversation(s) were created on the retry", creates.Load())
+			}
+		})
+	}
+}
+
+// TestFindOrCreateConversation_NetworkFailureCreatesNothing: the same for a
+// failure without a status (connection refused, timeout).
+func TestFindOrCreateConversation_NetworkFailureCreatesNothing(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	c := newTestClient(t, server.URL)
+	server.Close()
+
+	conv, err := c.FindOrCreateConversation(7, "")
+	if err == nil || conv != nil {
+		t.Fatalf("FindOrCreateConversation = %+v, %v; want an error and no conversation", conv, err)
+	}
+	if !Retryable(err) {
+		t.Fatalf("a network failure must stay retryable, got %v", err)
+	}
+}
+
+// TestFindOrCreateConversation_UnknownContactStillReportsTheCreateError: a 404
+// for the list means Chatwoot does not know the contact. The create is still
+// attempted and its own answer is what the caller gets, as before.
+func TestFindOrCreateConversation_UnknownContactStillReportsTheCreateError(t *testing.T) {
+	var creates atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodGet:
-			writeJSON(t, w, http.StatusInternalServerError, map[string]any{"error": "find failed"})
-		case r.Method == http.MethodPost:
-			writeJSON(t, w, http.StatusOK, map[string]any{"payload": map[string]any{"id": 800}})
+		switch r.Method {
+		case http.MethodGet:
+			writeJSON(t, w, http.StatusNotFound, map[string]any{"error": "Resource could not be found"})
+		case http.MethodPost:
+			creates.Add(1)
+			writeJSON(t, w, http.StatusNotFound, map[string]any{"error": "Resource could not be found"})
 		default:
 			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.String())
 		}
@@ -758,12 +842,11 @@ func TestFindOrCreateConversation_SwallowsFindErrorThenCreates(t *testing.T) {
 	defer server.Close()
 
 	c := newTestClient(t, server.URL)
-	conv, err := c.FindOrCreateConversation(7, "")
-	if err != nil {
-		t.Fatalf("FindOrCreateConversation should swallow find error, got: %v", err)
+	if _, err := c.FindOrCreateConversation(7, ""); err == nil {
+		t.Fatal("expected the create error for a contact Chatwoot does not know")
 	}
-	if conv.ID != 800 {
-		t.Fatalf("conv.ID = %d, want 800 (created after find error)", conv.ID)
+	if creates.Load() != 1 {
+		t.Fatalf("creates = %d, want the one attempt", creates.Load())
 	}
 }
 
@@ -927,7 +1010,7 @@ func TestDeleteMessage_SendsDelete(t *testing.T) {
 		if r.Method != http.MethodDelete || r.URL.Path != "/api/v1/accounts/1/conversations/5/messages/9" {
 			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.String())
 		}
-		if got := r.Header.Get("api_access_token"); got != "token" {
+		if got := r.Header.Get("api-access-token"); got != "token" {
 			t.Fatalf("api token = %q, want token", got)
 		}
 		w.WriteHeader(http.StatusOK)
@@ -984,6 +1067,8 @@ func TestCreateMessage_WithAttachmentUploadsMultipart(t *testing.T) {
 	// With attachments, the request becomes multipart/form-data. We assert
 	// the text fields ride along, the file part carries the right filename
 	// and Content-Type, and the returned id is decoded from the response.
+	// Uses .oga extension (the primary test case); .ogg is covered by
+	// TestMimeTypeForExt below.
 	tmp := filepath.Join(t.TempDir(), "voice.oga")
 	if err := os.WriteFile(tmp, []byte("OGGDATA"), 0o600); err != nil {
 		t.Fatalf("write temp file: %v", err)
@@ -1051,12 +1136,125 @@ func TestCreateMessage_WithAttachmentUploadsMultipart(t *testing.T) {
 	defer server.Close()
 
 	c := newTestClient(t, server.URL)
-	id, err := c.CreateMessage(5, "caption", "incoming", []string{tmp}, MessageOptions{})
+	id, err := c.CreateMessage(5, "caption", "incoming", []MessageAttachment{{Path: tmp}}, MessageOptions{})
 	if err != nil {
 		t.Fatalf("CreateMessage: %v", err)
 	}
 	if id != 4242 {
 		t.Fatalf("id = %d, want 4242", id)
+	}
+}
+
+func TestCreateMessage_AttachmentFileNameOverridesLocalBasename(t *testing.T) {
+	// A caller-supplied FileName (e.g. the WhatsApp message's original
+	// filename, threaded through from chat storage) must be shown to
+	// Chatwoot instead of the local disk path's basename - which is often a
+	// random temp/generated name with no meaning to the operator.
+	tmp := filepath.Join(t.TempDir(), "chatwoot-sync-38210497.oga")
+	if err := os.WriteFile(tmp, []byte("OGGDATA"), 0o600); err != nil {
+		t.Fatalf("write temp file: %v", err)
+	}
+
+	var gotFileName string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, params, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		mr := multipart.NewReader(r.Body, params["boundary"])
+		for {
+			part, err := mr.NextPart()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatalf("NextPart: %v", err)
+			}
+			if part.FormName() == "attachments[]" {
+				gotFileName = part.FileName()
+			}
+		}
+		writeJSON(t, w, http.StatusOK, map[string]any{"id": 1})
+	}))
+	defer server.Close()
+
+	c := newTestClient(t, server.URL)
+	att := []MessageAttachment{{Path: tmp, FileName: "voice-note.oga"}}
+	if _, err := c.CreateMessage(5, "x", "incoming", att, MessageOptions{}); err != nil {
+		t.Fatalf("CreateMessage: %v", err)
+	}
+	if gotFileName != "voice-note.oga" {
+		t.Errorf("filename = %q, want %q (the display name, not the local temp basename)", gotFileName, "voice-note.oga")
+	}
+	att[0].FileName = "voice-note"
+	if _, err := c.CreateMessage(5, "x", "incoming", att, MessageOptions{}); err != nil {
+		t.Fatalf("CreateMessage: %v", err)
+	}
+	if gotFileName != "voice-note.oga" {
+		t.Errorf("filename = %q, want resolved extension", gotFileName)
+	}
+	att[0].FileName = "voice-note.oga(1)"
+	if _, err := c.CreateMessage(5, "x", "incoming", att, MessageOptions{}); err != nil {
+		t.Fatalf("CreateMessage: %v", err)
+	}
+	if gotFileName != "voice-note.oga(1).oga" {
+		t.Errorf("filename = %q, want the path's extension appended to a mismatched suffix", gotFileName)
+	}
+}
+
+func TestCreateMessage_AttachmentFileNameEscapesQuotes(t *testing.T) {
+	// A WhatsApp-supplied filename is attacker-controlled input landing in a
+	// hand-built Content-Disposition header. An embedded quote must not let
+	// the value escape the quoted filename parameter and corrupt the
+	// multipart request (or smuggle extra header parameters).
+	tmp := filepath.Join(t.TempDir(), "a.pdf")
+	if err := os.WriteFile(tmp, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write temp file: %v", err)
+	}
+
+	var gotFileName string
+	var partCount int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, params, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		mr := multipart.NewReader(r.Body, params["boundary"])
+		for {
+			part, err := mr.NextPart()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatalf("NextPart: %v", err)
+			}
+			partCount++
+			if part.FormName() == "attachments[]" {
+				gotFileName = part.FileName()
+			}
+		}
+		writeJSON(t, w, http.StatusOK, map[string]any{"id": 1})
+	}))
+	defer server.Close()
+
+	c := newTestClient(t, server.URL)
+	// A quote must round-trip through escaping; control bytes (NUL and DEL
+	// make multipart.Reader reject the header) must be dropped; non-ASCII
+	// names must pass through.
+	tests := map[string]string{
+		`evil"; filename="injected.pdf`: `evil"; filename="injected.pdf`,
+		"bad\x00\x7f\r\n\t.pdf":         "bad.pdf",
+		"bad.p\x00df":                   "bad.pdf",
+		"inv\u202eoice.pdf":             "invoice.pdf",
+		"\u2067تقرير\u2069.pdf":         "تقرير.pdf",
+		"合同.pdf":                        "合同.pdf",
+	}
+	for name, want := range tests {
+		partCount, gotFileName = 0, ""
+		att := []MessageAttachment{{Path: tmp, FileName: name}}
+		if _, err := c.CreateMessage(5, "x", "incoming", att, MessageOptions{}); err != nil {
+			t.Fatalf("CreateMessage(%q): %v", name, err)
+		}
+		if partCount == 0 {
+			t.Fatalf("%q: no multipart parts parsed - malformed Content-Disposition header", name)
+		}
+		if gotFileName != want {
+			t.Errorf("filename = %q, want %q", gotFileName, want)
+		}
 	}
 }
 
@@ -1095,12 +1293,60 @@ func TestCreateMessage_AttachmentUnknownExtensionUsesOctetStream(t *testing.T) {
 	defer server.Close()
 
 	c := newTestClient(t, server.URL)
-	id, err := c.CreateMessage(5, "x", "incoming", []string{tmp}, MessageOptions{})
+	id, err := c.CreateMessage(5, "x", "incoming", []MessageAttachment{{Path: tmp}}, MessageOptions{})
 	if err != nil {
 		t.Fatalf("CreateMessage: %v", err)
 	}
 	if id != 1 {
 		t.Fatalf("id = %d, want 1", id)
+	}
+}
+
+func TestMimeTypeForExt(t *testing.T) {
+	// These cases assert the fallback table covers extensions absent from
+	// Go's built-in mime table. On systems with /etc/mime.types the OS
+	// lookup returns first, so we verify the result is an audio/* type
+	// (not the application/octet-stream that would appear without the
+	// table on Alpine containers without mailcap).
+	audioExts := []string{".ogg", ".oga", ".opus", ".mp3", ".m4a", ".aac"}
+	for _, ext := range audioExts {
+		got := mimeTypeForExt(ext)
+		if !strings.HasPrefix(got, "audio/") {
+			t.Errorf("mimeTypeForExt(%q) = %q, want audio/* (bug: would be application/octet-stream on Alpine without mailcap)", ext, got)
+		}
+	}
+	// .mp4 should resolve to video/*
+	if got := mimeTypeForExt(".mp4"); !strings.HasPrefix(got, "video/") {
+		t.Errorf("mimeTypeForExt(%q) = %q, want video/*", ".mp4", got)
+	}
+	// Unknown extension → octet-stream fallback
+	if got := mimeTypeForExt(".xyz123"); got != "application/octet-stream" {
+		t.Errorf("mimeTypeForExt(%q) = %q, want application/octet-stream", ".xyz123", got)
+	}
+}
+
+// TestFallbackMimeType checks the table itself: mimeTypeForExt consults the
+// host MIME database first, so on a host that knows these extensions its test
+// would pass even with a broken table.
+func TestFallbackMimeType(t *testing.T) {
+	tests := map[string]string{
+		".ogg":    "audio/ogg",
+		".OGA":    "audio/ogg",
+		".opus":   "audio/ogg",
+		".mp3":    "audio/mpeg",
+		".mp4":    "video/mp4",
+		".m4v":    "video/mp4",
+		".m4a":    "audio/mp4",
+		".aac":    "audio/aac",
+		".amr":    "audio/amr",
+		".awb":    "audio/amr-wb",
+		".xyz123": "application/octet-stream",
+		"":        "application/octet-stream",
+	}
+	for ext, want := range tests {
+		if got := fallbackMimeType(ext); got != want {
+			t.Errorf("fallbackMimeType(%q) = %q, want %q", ext, got, want)
+		}
 	}
 }
 
@@ -1117,7 +1363,7 @@ func TestCreateMessage_AttachmentMissingFileFailsBeforeRequest(t *testing.T) {
 	defer server.Close()
 
 	c := newTestClient(t, server.URL)
-	_, err := c.CreateMessage(5, "text only", "incoming", []string{missing}, MessageOptions{})
+	_, err := c.CreateMessage(5, "text only", "incoming", []MessageAttachment{{Path: missing}}, MessageOptions{})
 	if err == nil {
 		t.Fatal("CreateMessage error = nil, want missing attachment error")
 	}
@@ -1137,7 +1383,7 @@ func TestCreateMessage_AttachmentNon200(t *testing.T) {
 	defer server.Close()
 
 	c := newTestClient(t, server.URL)
-	id, err := c.CreateMessage(5, "x", "incoming", []string{tmp}, MessageOptions{})
+	id, err := c.CreateMessage(5, "x", "incoming", []MessageAttachment{{Path: tmp}}, MessageOptions{})
 	if id != 0 {
 		t.Fatalf("id = %d, want 0", id)
 	}
@@ -1163,7 +1409,7 @@ func TestCreateMessage_AttachmentMissingIDReturnsZero(t *testing.T) {
 	defer server.Close()
 
 	c := newTestClient(t, server.URL)
-	id, err := c.CreateMessage(5, "x", "incoming", []string{tmp}, MessageOptions{})
+	id, err := c.CreateMessage(5, "x", "incoming", []MessageAttachment{{Path: tmp}}, MessageOptions{})
 	if err != nil {
 		t.Fatalf("CreateMessage: %v", err)
 	}
@@ -1174,7 +1420,17 @@ func TestCreateMessage_AttachmentMissingIDReturnsZero(t *testing.T) {
 
 // --- Echo dedup map (MarkMessageAsSent / IsMessageSentByUs) ----------------
 
+// resetEchoDedup empties the package-global echo-dedup map for the duration of
+// a test and again when it ends, so a test neither sees ids left by an earlier
+// test (or an earlier -count iteration) nor leaves its own behind.
+func resetEchoDedup(t *testing.T) {
+	t.Helper()
+	sentMessageIDs.Clear()
+	t.Cleanup(sentMessageIDs.Clear)
+}
+
 func TestEchoDedup_MapBehavior(t *testing.T) {
+	resetEchoDedup(t)
 	const acc = 1
 	// MarkMessageAsSent(_, 0) is a no-op and IsMessageSentByUs(_, 0) is always
 	// false: id 0 is the "no id" sentinel returned by CreateMessage and must
@@ -1184,9 +1440,7 @@ func TestEchoDedup_MapBehavior(t *testing.T) {
 		t.Error("IsMessageSentByUs(acc, 0) = true, want false")
 	}
 
-	// A real id, once marked, is recognized as ours. We use a large, fixed
-	// id unlikely to collide with anything (the map is package-global and
-	// shared, but this exact value is only touched here). IsMessageSentByUs
+	// A real id, once marked, is recognized as ours. IsMessageSentByUs
 	// does not delete on read, so it stays true on a second check — Chatwoot
 	// fires multiple webhook events for one message.
 	const id = 987654321
@@ -1212,6 +1466,7 @@ func TestEchoDedup_MapBehavior(t *testing.T) {
 // message we sent in account A would suppress a genuine agent reply with the
 // same id in account B (dropped reply).
 func TestEchoDedup_AccountPartitioned(t *testing.T) {
+	resetEchoDedup(t)
 	const id = 555111222
 	const accA, accB = 11, 22
 

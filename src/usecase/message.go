@@ -36,6 +36,11 @@ type serviceMessage struct {
 	markReadFn      markReadFunc
 	sendMessageFn   func(ctx context.Context, client *whatsmeow.Client, recipient types.JID, message *waE2E.Message) (whatsmeow.SendResponse, error)
 	sendAppStateFn  func(ctx context.Context, client *whatsmeow.Client, patch appstate.PatchInfo) error
+
+	// Media download seams; nil uses the real whatsmeow/CDN implementations.
+	extractMediaFn         extractMediaFunc
+	requestMediaReuploadFn requestMediaReuploadFunc
+	fetchReuploadedMediaFn fetchReuploadedMediaFunc
 }
 
 func NewMessageService(chatStorageRepo domainChatStorage.IChatStorageRepository) domainMessage.IMessageUsecase {
@@ -89,7 +94,23 @@ func (service serviceMessage) deleteStoredMessage(ctx context.Context, client *w
 	return nil
 }
 
-func isGroupReadSenderServer(server string) bool {
+// storedMessageForAction loads the calling device's own copy of a message in
+// one chat. Each device stores its own row for a message, and the rows differ:
+// the sender's copy is "from me", a recipient's is not, and only a device that
+// received the message holds its media keys. A lookup by ID alone can return
+// another device's row, so it must never back a user-facing action.
+func (service serviceMessage) storedMessageForAction(ctx context.Context, chatJID types.JID, messageID string) (*domainChatStorage.Message, error) {
+	if service.chatStorageRepo == nil {
+		return nil, nil
+	}
+	deviceID := storageDeviceID(ctx)
+	if deviceID == "" {
+		return nil, fmt.Errorf("device identification required")
+	}
+	return service.chatStorageRepo.GetMessageByIDChatAndDevice(deviceID, chatJID.ToNonAD().String(), messageID)
+}
+
+func isUserSenderServer(server string) bool {
 	switch server {
 	case types.DefaultUserServer, types.HiddenUserServer, types.LegacyUserServer, types.MessengerServer:
 		return true
@@ -112,7 +133,7 @@ func normalizeGroupReadSender(ctx context.Context, client *whatsmeow.Client, raw
 	if senderJID.Server == types.HiddenUserServer {
 		senderJID = utils.ResolveLIDToPhone(ctx, senderJID, client).ToNonAD()
 	}
-	if senderJID.User == "" || !isGroupReadSenderServer(senderJID.Server) {
+	if senderJID.User == "" || !isUserSenderServer(senderJID.Server) {
 		return types.JID{}, fmt.Errorf("invalid sender JID %s for group message %s", senderJID.String(), messageID)
 	}
 	return senderJID, nil
@@ -473,6 +494,10 @@ func (service serviceMessage) updateStoredMessage(
 	return nil
 }
 
+// UpdateMessage implements message.IMessageService. It edits a sent message;
+// with MediaType set, it replaces that image or document's caption instead of
+// sending a text edit, and refuses a MediaType that differs from the stored
+// copy's type.
 func (service serviceMessage) UpdateMessage(ctx context.Context, request domainMessage.UpdateMessageRequest) (response domainMessage.GenericResponse, err error) {
 	if err = validations.ValidateUpdateMessage(ctx, request); err != nil {
 		return response, err
@@ -488,8 +513,35 @@ func (service serviceMessage) UpdateMessage(ctx context.Context, request domainM
 		return response, err
 	}
 
+	// WhatsApp ignores a caption edit of another message type, so only a stored
+	// copy of the requested type is updated. With no stored copy the type cannot
+	// be checked: the edit is sent, and storage gets no row whose type is a guess.
+	uncachedCaptionEdit := false
+	if request.MediaType != "" {
+		stored, err := service.storedMessageForAction(ctx, dataWaRecipient, request.MessageID)
+		if err != nil {
+			return response, fmt.Errorf("failed to resolve message %s: %w", request.MessageID, err)
+		}
+		uncachedCaptionEdit = stored == nil
+		if stored != nil && stored.MediaType != request.MediaType {
+			storedType := stored.MediaType
+			if storedType == "" {
+				storedType = "text"
+			}
+			return response, pkgError.ValidationError(fmt.Sprintf("media_type: message %s is %s, not %s.", request.MessageID, storedType, request.MediaType))
+		}
+	}
+
 	text := request.Message
 	msg := &waE2E.Message{Conversation: proto.String(text)}
+	// WhatsApp applies a caption edit only when it carries the media message's own
+	// type; a Conversation edit of an image or document is accepted and then ignored.
+	switch request.MediaType {
+	case "image":
+		msg = &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: proto.String(text)}}
+	case "document":
+		msg = &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{Caption: proto.String(text)}}
+	}
 	if link := strings.TrimSpace(request.Link); link != "" {
 		if !containsLinkToken(text, link) {
 			text = buildLinkMessageText(text, link)
@@ -504,8 +556,10 @@ func (service serviceMessage) UpdateMessage(ctx context.Context, request domainM
 		return response, err
 	}
 
-	if err := service.updateStoredMessage(ctx, client, request.MessageID, dataWaRecipient.ToNonAD(), text, ts.ID, ts.Timestamp); err != nil {
-		return response, err
+	if !uncachedCaptionEdit {
+		if err := service.updateStoredMessage(ctx, client, request.MessageID, dataWaRecipient.ToNonAD(), text, ts.ID, ts.Timestamp); err != nil {
+			return response, err
+		}
 	}
 
 	response.MessageID = ts.ID
@@ -608,6 +662,88 @@ func (service serviceMessage) StarMessage(ctx context.Context, request domainMes
 	return nil
 }
 
+// PinMessage sends a pin or unpin request for a message stored for this device and chat.
+func (service serviceMessage) PinMessage(ctx context.Context, request domainMessage.PinRequest) (response domainMessage.GenericResponse, err error) {
+	if err = validations.ValidatePinMessage(ctx, request); err != nil {
+		return response, err
+	}
+
+	client := whatsapp.ClientFromContext(ctx)
+	if client == nil {
+		return response, pkgError.ErrWaCLI
+	}
+	chatJID, err := service.validateJID(client, request.Phone)
+	if err != nil {
+		return response, err
+	}
+	chatJID = chatJID.ToNonAD()
+	if service.chatStorageRepo == nil {
+		return response, fmt.Errorf("cannot resolve a pin target without chat storage")
+	}
+	// A chat may have stored messages under its LID before its phone mapping was known.
+	storedChat := chatJID
+	if requested := utils.FormatJID(request.Phone); requested.Server == types.HiddenUserServer {
+		storedChat = requested
+	}
+	target, err := service.storedMessageForAction(ctx, storedChat, request.MessageID)
+	if err == nil && target == nil {
+		if storedChat == chatJID {
+			storedChat = utils.ResolvePhoneToLID(ctx, chatJID, client).ToNonAD()
+		} else {
+			storedChat = chatJID
+		}
+		if !storedChat.IsEmpty() {
+			target, err = service.storedMessageForAction(ctx, storedChat, request.MessageID)
+		}
+	}
+	if err != nil {
+		return response, fmt.Errorf("failed to resolve pin target: %w", err)
+	}
+	if target == nil {
+		return response, pkgError.ValidationError("message not found for current device and chat")
+	}
+
+	sender := types.EmptyJID // BuildMessageKey interprets an empty sender as an outgoing message.
+	if !target.IsFromMe {
+		sender, err = utils.ParseJID(target.Sender)
+		if err != nil || sender.User == "" || strings.Trim(sender.User, "0123456789") != "" ||
+			strings.Count(target.Sender, "@") > 1 || !isUserSenderServer(sender.Server) {
+			return response, fmt.Errorf("invalid sender for incoming message %s", request.MessageID)
+		}
+	}
+	key := client.BuildMessageKey(storedChat, sender, request.MessageID)
+	if key.GetFromMe() != target.IsFromMe {
+		return response, fmt.Errorf("sender conflicts with stored message direction for %s", request.MessageID)
+	}
+
+	action := "Unpin"
+	pinType := waE2E.PinInChatMessage_UNPIN_FOR_ALL
+	duration := uint32(0)
+	if request.IsPinned {
+		action = "Pin"
+		pinType = waE2E.PinInChatMessage_PIN_FOR_ALL
+		duration = domainMessage.PinDuration7Days
+		if request.Duration != nil {
+			duration = *request.Duration
+		}
+	}
+	msg := &waE2E.Message{
+		PinInChatMessage: &waE2E.PinInChatMessage{
+			Key:               key,
+			Type:              pinType.Enum(),
+			SenderTimestampMS: proto.Int64(time.Now().UnixMilli()),
+		},
+		MessageContextInfo: &waE2E.MessageContextInfo{MessageAddOnDurationInSecs: proto.Uint32(duration)},
+	}
+	ack, err := service.sendMessage(ctx, client, chatJID, msg)
+	if err != nil {
+		return response, err
+	}
+	response.MessageID = request.MessageID
+	response.Status = fmt.Sprintf("%s request sent for message %s (server timestamp: %s)", action, request.MessageID, ack.Timestamp)
+	return response, nil
+}
+
 // DownloadMedia implements message.IMessageService.
 func (service serviceMessage) DownloadMedia(ctx context.Context, request domainMessage.DownloadMediaRequest) (response domainMessage.DownloadMediaResponse, err error) {
 	if err = validations.ValidateDownloadMedia(ctx, request); err != nil {
@@ -619,19 +755,24 @@ func (service serviceMessage) DownloadMedia(ctx context.Context, request domainM
 		return response, pkgError.ErrWaCLI
 	}
 
-	dataWaRecipient, err := utils.ValidateJidWithLogin(client, request.Phone)
+	dataWaRecipient, err := service.validateJID(client, request.Phone)
 	if err != nil {
 		return response, err
 	}
 
-	// Query the message from chat storage
-	message, err := service.chatStorageRepo.GetMessageByID(request.MessageID)
+	// Query the message from chat storage. The row holds the media keys, so
+	// it must be this device's own copy in the requested chat: a message that
+	// only another device received is "not found" here.
+	if service.chatStorageRepo == nil {
+		return response, fmt.Errorf("cannot download media for message %s without chat storage", request.MessageID)
+	}
+	message, err := service.storedMessageForAction(ctx, dataWaRecipient, request.MessageID)
 	if err != nil {
 		return response, fmt.Errorf("message not found: %v", err)
 	}
 
 	if message == nil {
-		return response, fmt.Errorf("message with ID %s not found", request.MessageID)
+		return response, fmt.Errorf("message with ID %s not found in chat %s for current device", request.MessageID, dataWaRecipient.String())
 	}
 
 	directPath := utils.ResolveMediaDirectPath(message.DirectPath, message.URL)
@@ -641,9 +782,11 @@ func (service serviceMessage) DownloadMedia(ctx context.Context, request domainM
 		return response, fmt.Errorf("message %s does not contain downloadable media", request.MessageID)
 	}
 
-	// Verify the message is from the specified chat
-	if message.ChatJID != dataWaRecipient.String() {
-		return response, fmt.Errorf("message %s does not belong to chat %s", request.MessageID, dataWaRecipient.String())
+	if request.Inline {
+		if message.FileLength > utils.InlineMediaMaxBytes {
+			return response, utils.InlineMediaSizeError(message.MediaType, message.FileLength, false)
+		}
+		ctx = utils.WithInlineMediaLimit(ctx, message.MediaType)
 	}
 
 	// Create directory structure for organized storage
@@ -655,24 +798,18 @@ func (service serviceMessage) DownloadMedia(ctx context.Context, request domainM
 		return response, fmt.Errorf("failed to create directory: %v", err)
 	}
 
-	downloadableMsg, err := utils.BuildDownloadableMessage(
-		message.MediaType,
-		message.URL,
-		directPath,
-		message.Filename,
-		message.MediaKey,
-		message.FileSHA256,
-		message.FileEncSHA256,
-		message.FileLength,
-	)
+	downloadableMsg, err := utils.BuildStoredDownloadableMessage(message, directPath)
 	if err != nil {
-		return response, fmt.Errorf("unsupported media type: %s", message.MediaType)
+		return response, err
 	}
 
-	// Download the media using existing utils.ExtractMedia function
-	extractedMedia, err := utils.ExtractMedia(ctx, client, dateDir, downloadableMsg)
+	// Download the media; media expired on the server is re-requested from the phone.
+	extractedMedia, err := service.extractMedia(ctx, client, dateDir, downloadableMsg)
+	if utils.IsExpiredMediaError(err) {
+		extractedMedia, err = service.recoverExpiredMedia(ctx, client, message, dateDir, err)
+	}
 	if err != nil {
-		return response, fmt.Errorf("failed to download media: %v", err)
+		return response, fmt.Errorf("failed to download media: %w", err)
 	}
 
 	// Get file size
@@ -685,6 +822,7 @@ func (service serviceMessage) DownloadMedia(ctx context.Context, request domainM
 	response.MessageID = request.MessageID
 	response.Status = fmt.Sprintf("Media downloaded successfully to %s", extractedMedia.MediaPath)
 	response.MediaType = message.MediaType
+	response.MIMEType = extractedMedia.MimeType
 	response.Filename = filepath.Base(extractedMedia.MediaPath)
 	response.FilePath = extractedMedia.MediaPath
 	if fileInfo != nil {

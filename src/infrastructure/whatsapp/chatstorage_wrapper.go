@@ -1,6 +1,7 @@
 package whatsapp
 
 import (
+	"cmp"
 	"context"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 // to keep chat/message separation per device without importing chatstorage to avoid cycles.
 type deviceChatStorage struct {
 	deviceID string
+	device   *DeviceInstance
 	base     domainChatStorage.IChatStorageRepository
 }
 
@@ -21,10 +23,14 @@ func newDeviceChatStorage(deviceID string, base domainChatStorage.IChatStorageRe
 	if base == nil {
 		return nil
 	}
-	return &deviceChatStorage{
-		deviceID: deviceID,
-		base:     base,
-	}
+	return bindChatStorage(&DeviceInstance{id: deviceID}, base)
+}
+
+// The device is a read-only snapshot shared by the event and its storage calls.
+func bindChatStorage(device *DeviceInstance, base domainChatStorage.IChatStorageRepository) *deviceChatStorage {
+	scoped := &deviceChatStorage{deviceID: cmp.Or(device.jid, device.id), device: device, base: base}
+	device.chatStorageRepo = scoped
+	return scoped
 }
 
 func (r *deviceChatStorage) withDeviceChat(chat *domainChatStorage.Chat) *domainChatStorage.Chat {
@@ -37,20 +43,50 @@ func (r *deviceChatStorage) withDeviceChat(chat *domainChatStorage.Chat) *domain
 	return chat
 }
 
+// SQLite resolves both the partition and LID lookups from its context. Retain
+// the client that owns this wrapper even if the live slot has since re-paired.
+func (r *deviceChatStorage) storageContext(ctx context.Context) context.Context {
+	if device, _ := DeviceFromContext(ctx); device == r.device {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return ContextWithDevice(ctx, r.device)
+}
+
 func (r *deviceChatStorage) CreateMessage(ctx context.Context, evt *events.Message) error {
-	return r.base.CreateMessage(ctx, evt)
+	return r.base.CreateMessage(r.storageContext(ctx), evt)
 }
 
 func (r *deviceChatStorage) CreateReaction(ctx context.Context, evt *events.Message) error {
-	return r.base.CreateReaction(ctx, evt)
+	return r.base.CreateReaction(r.storageContext(ctx), evt)
+}
+
+func (r *deviceChatStorage) GetReactionForEvent(ctx context.Context, evt *events.Message) (*domainChatStorage.Reaction, error) {
+	return r.base.GetReactionForEvent(r.storageContext(ctx), evt)
 }
 
 func (r *deviceChatStorage) CreateIncomingCallRecord(ctx context.Context, evt *events.CallOffer, autoRejected bool) error {
-	return r.base.CreateIncomingCallRecord(ctx, evt, autoRejected)
+	return r.base.CreateIncomingCallRecord(r.storageContext(ctx), evt, autoRejected)
 }
 
 func (r *deviceChatStorage) StoreChat(chat *domainChatStorage.Chat) error {
 	return r.base.StoreChat(r.withDeviceChat(chat))
+}
+
+func (r *deviceChatStorage) UpdateGroupSubject(deviceID, groupJID, subject string) (bool, error) {
+	if deviceID == "" {
+		deviceID = r.deviceID
+	}
+	return r.base.UpdateGroupSubject(deviceID, groupJID, subject)
+}
+
+func (r *deviceChatStorage) FillGroupSubject(deviceID, groupJID, subject string) error {
+	if deviceID == "" {
+		deviceID = r.deviceID
+	}
+	return r.base.FillGroupSubject(deviceID, groupJID, subject)
 }
 
 func (r *deviceChatStorage) GetChat(jid string) (*domainChatStorage.Chat, error) {
@@ -59,6 +95,13 @@ func (r *deviceChatStorage) GetChat(jid string) (*domainChatStorage.Chat, error)
 
 func (r *deviceChatStorage) GetChatByDevice(deviceID, jid string) (*domainChatStorage.Chat, error) {
 	return r.base.GetChatByDevice(deviceID, jid)
+}
+
+func (r *deviceChatStorage) GetPrivateChatNames(deviceID string) (map[string]string, error) {
+	if deviceID == "" {
+		deviceID = r.deviceID
+	}
+	return r.base.GetPrivateChatNames(deviceID)
 }
 
 func (r *deviceChatStorage) GetChats(filter *domainChatStorage.ChatFilter) ([]*domainChatStorage.Chat, error) {
@@ -91,8 +134,17 @@ func (r *deviceChatStorage) StoreMessagesBatch(messages []*domainChatStorage.Mes
 	return r.base.StoreMessagesBatch(messages)
 }
 
+func (r *deviceChatStorage) UpdateMessageMedia(deviceID, chatJID, messageID string, media domainChatStorage.MessageMedia) error {
+	if deviceID == "" {
+		deviceID = r.deviceID
+	}
+	return r.base.UpdateMessageMedia(deviceID, chatJID, messageID, media)
+}
+
+// GetMessageByID is scoped to this device, like every other read on the
+// wrapper: the base lookup by ID alone can return another device's row.
 func (r *deviceChatStorage) GetMessageByID(id string) (*domainChatStorage.Message, error) {
-	return r.base.GetMessageByID(id)
+	return r.base.GetMessageByIDAndDevice(r.deviceID, id)
 }
 
 func (r *deviceChatStorage) GetMessageByIDAndDevice(deviceID, id string) (*domainChatStorage.Message, error) {
@@ -134,12 +186,26 @@ func (r *deviceChatStorage) GetOldestMessageByDevice(deviceID, chatJID string) (
 	return r.base.GetOldestMessageByDevice(targetDeviceID, chatJID)
 }
 
+func (r *deviceChatStorage) GetNewestMessageAnchor(ctx context.Context, deviceID string, chatJIDs ...string) (*domainChatStorage.Message, error) {
+	if deviceID == "" {
+		deviceID = r.deviceID
+	}
+	return r.base.GetNewestMessageAnchor(ctx, deviceID, chatJIDs...)
+}
+
 func (r *deviceChatStorage) SearchMessages(deviceID, chatJID, searchText string, limit int) ([]*domainChatStorage.Message, error) {
 	targetDeviceID := deviceID
 	if targetDeviceID == "" {
 		targetDeviceID = r.deviceID
 	}
 	return r.base.SearchMessages(targetDeviceID, chatJID, searchText, limit)
+}
+
+func (r *deviceChatStorage) GetCallRecords(filter *domainChatStorage.CallRecordFilter) ([]*domainChatStorage.Message, int64, error) {
+	if filter != nil && filter.DeviceID == "" {
+		filter.DeviceID = r.deviceID
+	}
+	return r.base.GetCallRecords(filter)
 }
 
 func (r *deviceChatStorage) DeleteMessage(id, chatJID string) error {
@@ -165,12 +231,19 @@ func (r *deviceChatStorage) GetChatwootMessageLinkByWhatsAppID(deviceID, waMessa
 	return r.base.GetChatwootMessageLinkByWhatsAppID(targetDeviceID, waMessageID)
 }
 
-func (r *deviceChatStorage) GetChatwootMessageLinkByChatwootID(deviceID string, chatwootMessageID int) (*domainChatStorage.ChatwootMessageLink, error) {
+func (r *deviceChatStorage) ListChatwootMessageLinksByChatwootID(deviceID string, chatwootMessageID int) ([]*domainChatStorage.ChatwootMessageLink, error) {
 	targetDeviceID := deviceID
 	if targetDeviceID == "" {
 		targetDeviceID = r.deviceID
 	}
-	return r.base.GetChatwootMessageLinkByChatwootID(targetDeviceID, chatwootMessageID)
+	return r.base.ListChatwootMessageLinksByChatwootID(targetDeviceID, chatwootMessageID)
+}
+
+func (r *deviceChatStorage) GetChatwootMessageLinkForReply(filter domainChatStorage.ChatwootReplyLinkFilter) (*domainChatStorage.ChatwootMessageLink, error) {
+	if filter.DeviceID == "" {
+		filter.DeviceID = r.deviceID
+	}
+	return r.base.GetChatwootMessageLinkForReply(filter)
 }
 
 func (r *deviceChatStorage) GetLatestChatwootMessageLinkByConversation(conversationID, accountID int, allowLegacyZero bool, configID int64) (*domainChatStorage.ChatwootMessageLink, error) {
@@ -229,6 +302,18 @@ func (r *deviceChatStorage) GetLatestUnreadChatwootMessageLinkByChat(deviceID, w
 	return r.base.GetLatestUnreadChatwootMessageLinkByChat(targetDeviceID, waChatJID)
 }
 
+func (r *deviceChatStorage) GetLatestOutgoingChatwootMessageLinkByChat(deviceID, waChatJID string, configID int64, accountID, inboxID int) (*domainChatStorage.ChatwootMessageLink, error) {
+	return latestDeliveredChatwootReply(r.base, deviceID, waChatJID, configID, accountID, inboxID)
+}
+
+func latestDeliveredChatwootReply(repo domainChatStorage.IChatStorageRepository, deviceID, chatJID string, configID int64, accountID, inboxID int) (*domainChatStorage.ChatwootMessageLink, error) {
+	lookup, ok := repo.(domainChatStorage.DeliveredReplyLookup)
+	if !ok {
+		return nil, nil
+	}
+	return lookup.GetLatestOutgoingChatwootMessageLinkByChat(deviceID, chatJID, configID, accountID, inboxID)
+}
+
 func (r *deviceChatStorage) EnqueueChatwootForwardEvent(event *domainChatStorage.ChatwootForwardEvent) error {
 	if event != nil && event.DeviceID == "" {
 		event.DeviceID = r.deviceID
@@ -270,12 +355,20 @@ func (r *deviceChatStorage) ClaimNextScheduledSend(now, leaseUntil time.Time, le
 	return r.base.ClaimNextScheduledSend(now, leaseUntil, leaseToken)
 }
 
-func (r *deviceChatStorage) ListExpiredScheduledSends(now time.Time) ([]*domainChatStorage.ScheduledSend, error) {
-	return r.base.ListExpiredScheduledSends(now)
+func (r *deviceChatStorage) ClaimExpiredScheduledSend(now, leaseUntil time.Time, leaseToken string) (*domainChatStorage.ScheduledSend, error) {
+	return r.base.ClaimExpiredScheduledSend(now, leaseUntil, leaseToken)
 }
 
 func (r *deviceChatStorage) ListScheduledSendIDs() ([]string, error) {
 	return r.base.ListScheduledSendIDs()
+}
+
+func (r *deviceChatStorage) SetScheduledSendPendingAttempt(id, leaseToken, messageID string, pollSecret []byte, now time.Time) (bool, error) {
+	return r.base.SetScheduledSendPendingAttempt(id, leaseToken, messageID, pollSecret, now)
+}
+
+func (r *deviceChatStorage) ClearScheduledSendPendingMessageID(deviceID, id string) error {
+	return r.base.ClearScheduledSendPendingMessageID(deviceID, id)
 }
 
 func (r *deviceChatStorage) RetryScheduledSend(id, leaseToken, lastError string, attempts int, nextRunAt time.Time) error {
@@ -295,10 +388,7 @@ func (r *deviceChatStorage) SetScheduledSendStatus(deviceID, id string, from []s
 }
 
 func (r *deviceChatStorage) StoreSentMessageWithContext(ctx context.Context, messageID string, senderJID string, recipientJID string, content string, timestamp time.Time, msg *waE2E.Message) error {
-	if _, ok := DeviceFromContext(ctx); !ok && r.deviceID != "" {
-		ctx = ContextWithDevice(ctx, NewDeviceInstance(r.deviceID, nil, nil))
-	}
-	return r.base.StoreSentMessageWithContext(ctx, messageID, senderJID, recipientJID, content, timestamp, msg)
+	return r.base.StoreSentMessageWithContext(r.storageContext(ctx), messageID, senderJID, recipientJID, content, timestamp, msg)
 }
 
 func (r *deviceChatStorage) UpsertPollDefinition(definition *domainChatStorage.PollDefinition) error {
@@ -432,6 +522,6 @@ func (r *deviceChatStorage) SetDeviceWebhookConfig(deviceID string, config *doma
 }
 
 // GetDeviceWebhookConfig retrieves the complete webhook configuration for a device.
-func (r *deviceChatStorage) GetDeviceWebhookConfig(deviceID string) (*domainChatStorage.DeviceWebhookConfig, error) {
-	return r.base.GetDeviceWebhookConfig(deviceID)
+func (r *deviceChatStorage) GetDeviceWebhookConfig(ctx context.Context, deviceID string) (*domainChatStorage.DeviceWebhookConfig, error) {
+	return r.base.GetDeviceWebhookConfig(ctx, deviceID)
 }
