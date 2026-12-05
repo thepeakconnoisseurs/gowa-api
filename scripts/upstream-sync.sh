@@ -20,6 +20,7 @@ verify() {
     || { echo "VERIFY FAIL: custom CI workflow missing or lost its image name"; fail=1; }
   grep -q 'WHATSAPP_PROXY' docs/ban-risk-mitigation.md || { echo "VERIFY FAIL: ban-risk mitigation guide missing"; fail=1; }
   grep -q 'CHATWOOT_IGNORE_JIDS' docs/chatwoot-integration-status.md || { echo "VERIFY FAIL: chatwoot integration status doc missing"; fail=1; }
+  grep -q '^## Local operator tooling' docs/chatwoot.md || { echo "VERIFY FAIL: docs/chatwoot.md lost the local operator tooling section"; fail=1; }
   grep -q 'gowa_copy_src_id' scripts/chatwoot-copy-inbox1-to-5.sh || { echo "VERIFY FAIL: chatwoot bulk-copy script missing"; fail=1; }
   grep -q '^## Upstream sync (custom fork)' AGENTS.md || { echo "VERIFY FAIL: AGENTS.md lost the upstream-sync section"; fail=1; }
   grep -q '<!-- bmad:context -->' AGENTS.md || { echo "VERIFY FAIL: AGENTS.md lost its managed-block markers - re-wrap manually"; fail=1; }
@@ -75,6 +76,14 @@ if ! grep -q '^## Upstream sync (custom fork)' AGENTS.md; then
   git show HEAD:AGENTS.md | sed -n '/^## Upstream sync (custom fork)/,$p' >> AGENTS.md
   git add AGENTS.md
   echo "  re-appended AGENTS.md upstream-sync section"
+fi
+
+# docs/chatwoot.md: union semantics - upstream actively maintains this file, so a
+# clean merge can still drop our fork-owned tooling section.
+if ! grep -q '^## Local operator tooling' docs/chatwoot.md; then
+  git show HEAD:docs/chatwoot.md | sed -n '/^## Local operator tooling (custom fork)/,$p' >> docs/chatwoot.md
+  git add docs/chatwoot.md
+  echo "  re-appended docs/chatwoot.md local operator tooling section"
 fi
 
 echo "== 6/6 verification gate =="
