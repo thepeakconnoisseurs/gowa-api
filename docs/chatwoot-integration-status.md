@@ -157,6 +157,18 @@
   intentionally NOT copied: contacts are shared across inboxes so they already
   apply to inbox 5. Re-run the label SQL after future copy re-runs (idempotent,
   additive; label deletions in inbox 1 are never propagated).
+- 2026-12-06: UPSTREAM SYNC v9.7.0 -> v9.12.0 (merge a00d2eb, 108 commits; procedure
+  docs/upstream-sync.md, backup branch backup/pre-upstream-sync-20261206). Upstream
+  heavily developed the Chatwoot surface this range: agent replies threaded as
+  quoted WhatsApp replies (#885/#950/#979), revoke-on-WA-on-Chatwoot-delete (#900,
+  interacts with CHATWOOT_MESSAGE_DELETE=true), no-reopen-of-resolved-on-history-sync
+  (#822, interacts with CHATWOOT_REOPEN_CONVERSATION default), CHATWOOT_EVENTS
+  filter (#974), proxy-compatible API token headers (#912, relevant: CHATWOOT_URL is
+  internal docker DNS), signed per-device webhooks (#914), poll options display
+  (#949). Env semantics above NOT yet re-verified against the new code; watch on
+  next operator session. Validation at merge time: go vet clean, full go test suite
+  green (in golang:1.26-alpine3.23 container; pkg/utils initially failed only due
+  to a read-only source mount, passed on re-run), AppVersion now v9.12.0.
 
 ## Rules for agents working on this integration
 
