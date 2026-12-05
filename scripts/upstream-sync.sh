@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 # Files whose LOCAL version is authoritative during upstream merges.
-PROTECTED_PATHS=(docker-compose.yml .github/workflows/build-custom-dockerhub.yaml)
+PROTECTED_PATHS=(docker-compose.yml .github/workflows/build-custom-dockerhub.yaml scripts/chatwoot-copy-inbox1-to-5.sh)
 
 # .gitignore is union-merged: these local entries must survive every sync.
 REQUIRED_GITIGNORE_ENTRIES=(".claude" ".agents" "_bmad*" ".gemini/" ".codex/")
@@ -20,6 +20,7 @@ verify() {
     || { echo "VERIFY FAIL: custom CI workflow missing or lost its image name"; fail=1; }
   grep -q 'WHATSAPP_PROXY' docs/ban-risk-mitigation.md || { echo "VERIFY FAIL: ban-risk mitigation guide missing"; fail=1; }
   grep -q 'CHATWOOT_IGNORE_JIDS' docs/chatwoot-integration-status.md || { echo "VERIFY FAIL: chatwoot integration status doc missing"; fail=1; }
+  grep -q 'gowa_copy_src_id' scripts/chatwoot-copy-inbox1-to-5.sh || { echo "VERIFY FAIL: chatwoot bulk-copy script missing"; fail=1; }
   grep -q '^## Upstream sync (custom fork)' AGENTS.md || { echo "VERIFY FAIL: AGENTS.md lost the upstream-sync section"; fail=1; }
   grep -q '<!-- bmad:context -->' AGENTS.md || { echo "VERIFY FAIL: AGENTS.md lost its managed-block markers - re-wrap manually"; fail=1; }
   local e
