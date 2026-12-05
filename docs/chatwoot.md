@@ -785,3 +785,15 @@ Expected response: `200 OK` with `status` such as `idle`, `running`, or `complet
 | `/devices` | GET | List all registered devices |
 | `/devices/{id}` | GET | Get device details |
 | `/devices/{id}/status` | GET | Check device connection status |
+
+## Local operator tooling (custom fork)
+
+- `scripts/chatwoot-copy-inbox1-to-5.sh` — idempotent bulk copy of all conversations
+  (full message history, attachments, shared ActiveStorage blobs) between Chatwoot
+  inboxes via direct Postgres; built for the peakwine deployment (inbox 1 WABA →
+  inbox 5 GOWA). Append-only and safe to re-run: new source conversations are copied
+  and new source messages appended using the `gowa_copy_src_id` / `GOWACOPY:`
+  provenance markers; deletions and status changes in the source inbox never
+  propagate. `--dry-run` prints read-only counts, `--run` executes in one
+  transaction (exclusive lock on `conversations`, idempotent marker indexes).
+  Operational record and invariants: docs/chatwoot-integration-status.md.
